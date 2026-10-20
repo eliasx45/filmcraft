@@ -2,6 +2,11 @@
 //! when it fails mid-stream (decode error, session lost to a GPU change or sleep, an in-band
 //! parameter-set change it was not set up for), without the caller noticing.
 //!
+//! New in-band parameter sets on a restart point (files concatenated from two recordings switch
+//! to another SPS / PPS mid-file) are first offered to the hardware decoder
+//! ([`VideoDecoder::reconfigure`]); only when it cannot take them, or they arrive anywhere else,
+//! does decoding continue in software.
+//!
 //! The hybrid keeps the samples fed since the last point decoding can restart from (the run's
 //! first sample, then every IDR / IRAP access unit). On a failure it builds the software decoder
 //! ([`filmcraft_codecs::software_video_decoder`], skipping registered factories), replays those
@@ -27,6 +32,9 @@ pub struct HybridDecoder {
     hw: Option<Box<dyn VideoDecoder>>,
     sw: Option<Box<dyn VideoDecoder>>,
     entry: SampleEntry,
+    /// The stream as the sample entry describes it (what a reset goes back to).
+    base: StreamInfo,
+    /// The stream as of the last in-band parameter change the hardware decoder took.
     info: StreamInfo,
     draft: bool,
     /// Samples (and pts) since the last restart point; `None` once the bound was passed.
@@ -49,6 +57,7 @@ impl HybridDecoder {
             hw: Some(hw),
             sw: None,
             entry,
+            base: info.clone(),
             info,
             draft: false,
             log: Some(Vec::new()),
@@ -103,6 +112,24 @@ impl HybridDecoder {
     /// entry's (the hardware session was set up from those).
     fn parameter_sets_changed(&self, sample: &[u8]) -> bool {
         self.info.parameters_changed(sample)
+    }
+
+    /// Set the hardware decoder up for the new parameters `sample` brings, which must start a
+    /// coded video sequence: an H.264 IDR, an HEVC IDR / BLA (a CRA's leading pictures need the
+    /// pictures before it, which a new session would not have).
+    fn reconfigure(&mut self, sample: &[u8]) -> Result<()> {
+        if !self.info.is_irap(sample) || self.info.keeps_previous_restart(sample) {
+            return Err(CodecError::Decode("in-band parameter sets differ from the sample entry's outside a restart point".into()));
+        }
+        let changed = |e: CodecError| CodecError::Decode(format!("new in-band parameter sets ({e})"));
+        let info = self.info.with_in_band_parameters(sample).map_err(changed)?;
+        let Some(hw) = self.hw.as_mut() else {
+            return Err(CodecError::Decode("no decoder".into()));
+        };
+        hw.reconfigure(&info).map_err(changed)?;
+        log::info!("{}: new in-band parameter sets, decoding continues in hardware", hw.name());
+        self.info = info;
+        Ok(())
     }
 
     /// Software output after a fallback: pictures already returned are dropped, carried hardware
@@ -184,8 +211,10 @@ impl VideoDecoder for HybridDecoder {
             return Ok(self.merge(frames));
         }
         self.remember(sample, pts);
-        if self.parameter_sets_changed(sample) {
-            return self.fall_back(CodecError::Decode("in-band parameter sets differ from the sample entry".into()));
+        if self.parameter_sets_changed(sample)
+            && let Err(e) = self.reconfigure(sample)
+        {
+            return self.fall_back(e);
         }
         let Some(hw) = self.hw.as_mut() else {
             return Err(CodecError::Decode("no decoder".into()));
@@ -217,6 +246,7 @@ impl VideoDecoder for HybridDecoder {
         if let Some(hw) = self.hw.as_mut() {
             hw.reset();
         }
+        self.info = self.base.clone();
         if let Some(sw) = self.sw.as_mut() {
             sw.reset();
         }

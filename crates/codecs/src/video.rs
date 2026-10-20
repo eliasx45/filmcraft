@@ -51,6 +51,13 @@ pub trait VideoDecoder: Send {
     fn thread_limited(&self) -> bool {
         false
     }
+    /// Hardware decoders ([`crate::hw`]): the stream switches to the parameters `info` describes
+    /// at the restart point fed next (new in-band parameter sets, as in files concatenated from
+    /// two recordings). `Ok` when the decoder is set up to decode it; an error (the default) makes
+    /// the caller continue in software.
+    fn reconfigure(&mut self, _info: &crate::hw::StreamInfo) -> Result<()> {
+        Err(CodecError::Unsupported(format!("{}: in-band parameter changes", self.name())))
+    }
 }
 
 /// Worker threads of the H.264 decoders made for background work (thumbnails): a frame-threaded

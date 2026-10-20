@@ -7,7 +7,9 @@
 //! software decoder.
 //!
 //! A session is created from the parameter sets of the sample entry (`avcC` / `hvcC`) with
-//! hardware decoding required, so streams the hardware cannot take are declined up front. Samples
+//! hardware decoding required, so streams the hardware cannot take are declined up front. New
+//! in-band parameter sets at an IDR ([`VideoDecoder::reconfigure`]) get a new format description,
+//! which the session takes when VideoToolbox says it can, else a new session from them. Samples
 //! are fed as `CMSampleBuffer`s with asynchronous decompression (a couple in flight); the output
 //! callback (on a VideoToolbox thread) copies each decoded
 //! `CVPixelBuffer` (NV12 / P010-style biplanar) into planar [`PixelData::Yuv8`] /
@@ -20,7 +22,7 @@ use std::panic::AssertUnwindSafe;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use filmcraft_codecs::hw::{NalCodec, NalStreamInfo};
+use filmcraft_codecs::hw::{NalCodec, NalStreamInfo, StreamInfo};
 use filmcraft_codecs::{CodecError, DecodedFrame, Result, VideoDecoder};
 use filmcraft_frame::{Chroma, PixelData, VideoFrame, pool};
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
@@ -50,7 +52,7 @@ const P210_VIDEO: u32 = u32::from_be_bytes(*b"x422");
 const P210_FULL: u32 = u32::from_be_bytes(*b"xf22");
 
 /// How decoded buffers are laid out and what each output picture carries.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Layout {
     pixel_format: u32,
     /// Coded size and output rectangle (luma samples).
@@ -415,8 +417,11 @@ pub fn hardware_available(codec: NalCodec) -> bool {
 
 /// The VideoToolbox decoder for one `avcC` / `hvcC` stream.
 pub struct VtDecoder {
+    /// The stream as of the last in-band parameter change ([`VideoDecoder::reconfigure`]).
     info: NalStreamInfo,
     layout: Layout,
+    /// The sample entry's stream and layout, which a reset goes back to.
+    base: (NalStreamInfo, Layout),
     /// `None` after a reset until the next sample (a fresh session per decoding run).
     session: Option<Session>,
     /// Decoded pictures waiting for presentation order (sorted by pts).
@@ -448,6 +453,7 @@ impl VtDecoder {
             NalCodec::Hevc => "VideoToolbox HEVC",
         };
         Ok(Self {
+            base: (info.clone(), layout.clone()),
             info,
             layout,
             session: Some(session),
@@ -551,6 +557,7 @@ impl VideoDecoder for VtDecoder {
     fn reset(&mut self) {
         // A fresh session per run (made on the next sample): no reference pictures survive a seek.
         self.session = None;
+        (self.info, self.layout) = self.base.clone();
         self.pending.clear();
         self.in_flight.clear();
         self.skip_rasl = false;
@@ -559,6 +566,34 @@ impl VideoDecoder for VtDecoder {
 
     fn name(&self) -> &str {
         self.name
+    }
+
+    fn reconfigure(&mut self, info: &StreamInfo) -> Result<()> {
+        let StreamInfo::Nal(info) = info else {
+            return Err(CodecError::Unsupported("not an avcC / hvcC stream".into()));
+        };
+        if info.codec != self.info.codec || info.length_size != self.info.length_size {
+            return Err(CodecError::Unsupported("another codec or NAL length size".into()));
+        }
+        let layout = layout(info).map_err(CodecError::Unsupported)?;
+        if let Some(session) = self.session.as_mut() {
+            let format = format_description(info).map_err(CodecError::Decode)?;
+            // SAFETY: the session and the format description are valid.
+            let accepted = layout == self.layout && unsafe { session.session.can_accept_format_description(&format) };
+            if accepted {
+                session.format = format;
+            } else {
+                let fresh = Session::new(info, layout.clone()).map_err(CodecError::Decode)?;
+                // pictures of the previous sequence still decoding come out of the old session
+                session.wait();
+                self.collect().map_err(CodecError::Decode)?;
+                self.session = Some(fresh);
+            }
+        }
+        // without a session (after a reset) the next sample makes one from the new parameters
+        self.info = info.clone();
+        self.layout = layout;
+        Ok(())
     }
 
     fn is_random_access(&self, sample: &[u8]) -> Option<bool> {

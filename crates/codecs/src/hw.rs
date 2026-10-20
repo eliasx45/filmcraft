@@ -183,6 +183,15 @@ impl StreamInfo {
         }
     }
 
+    /// The stream from `sample` on, after [`Self::parameters_changed`] said it brings new
+    /// parameters ([`NalStreamInfo::with_in_band_parameter_sets`]; an error for other streams).
+    pub fn with_in_band_parameters(&self, sample: &[u8]) -> Result<Self> {
+        match self {
+            Self::Nal(i) => i.with_in_band_parameter_sets(sample).map(Self::Nal),
+            Self::Frame(_) => Err(CodecError::Unsupported("an in-band format change".into())),
+        }
+    }
+
     /// As the software decoder's [`crate::VideoDecoder::is_random_access`].
     pub fn is_random_access(&self, sample: &[u8]) -> Option<bool> {
         match self {
@@ -247,9 +256,20 @@ impl NalStreamInfo {
         let npps = *avcc.get(pos).ok_or_else(|| CodecError::Decode("avcC truncated".into()))? as usize;
         pos += 1;
         read_sets(avcc, &mut pos, npps, &mut sets)?;
-        let sps_nal = sets.iter().take(nsps).find(|n| n.first().is_some_and(|h| h & 0x1f == 7)).ok_or_else(|| CodecError::Decode("avcC has no SPS".into()))?;
+        if !sets.iter().take(nsps).any(|n| n.first().is_some_and(|h| h & 0x1f == 7)) {
+            return Err(CodecError::Decode("avcC has no SPS".into()));
+        }
         if sets.len() == nsps {
             return Err(CodecError::Decode("avcC has no PPS".into()));
+        }
+        Self::h264(avcc_length_size(avcc), sets)
+    }
+
+    /// H.264 from its parameter sets (SPS first): the first SPS is the active one.
+    fn h264(length_size: usize, sets: Vec<Vec<u8>>) -> Result<Self> {
+        let sps_nal = sets.iter().find(|n| n.first().is_some_and(|h| h & 0x1f == 7)).ok_or_else(|| CodecError::Decode("no SPS".into()))?;
+        if !sets.iter().any(|n| n.first().is_some_and(|h| h & 0x1f == 8)) {
+            return Err(CodecError::Decode("no PPS".into()));
         }
         let sps = filmcraft_h264::params::Sps::parse(&filmcraft_bitstream::unescape_rbsp(sps_nal.get(1..).unwrap_or_default()))
             .map_err(|e| CodecError::Decode(e.to_string()))?;
@@ -257,7 +277,7 @@ impl NalStreamInfo {
         let vui = sps.vui.clone().unwrap_or_default();
         Ok(Self {
             codec: NalCodec::H264,
-            length_size: avcc_length_size(avcc),
+            length_size,
             highest_tid: None,
             parameter_sets: sets,
             coded: (sps.width(), sps.height()),
@@ -292,6 +312,11 @@ impl NalStreamInfo {
                 sets.extend(arr);
             }
         }
+        Self::hevc(length_size, highest_tid, sets)
+    }
+
+    /// HEVC from its parameter sets (VPS, SPS, PPS): the first SPS is the active one.
+    fn hevc(length_size: usize, highest_tid: Option<u8>, sets: Vec<Vec<u8>>) -> Result<Self> {
         let nal_type = |n: &[u8]| n.first().map(|h| (h >> 1) & 0x3f);
         let sps_nal = sets.iter().find(|n| nal_type(n) == Some(33)).ok_or_else(|| CodecError::Decode("hvcC has no SPS".into()))?;
         if !sets.iter().any(|n| nal_type(n) == Some(32)) || !sets.iter().any(|n| nal_type(n) == Some(34)) {
@@ -317,6 +342,27 @@ impl NalStreamInfo {
             par: sar_par(vui.sar),
             reorder: sps.max_num_reorder as usize,
         })
+    }
+
+    /// The stream from `sample` on, when `sample` brings in-band parameter sets: those of each
+    /// kind it carries (SPS, PPS; HEVC also VPS) replace the earlier ones of that kind, the others
+    /// are kept. An error when the new sets are not ones a decoder could be set up from (an H.264
+    /// SPS extension or subset SPS, an SPS our parser rejects, a kind left out).
+    pub fn with_in_band_parameter_sets(&self, sample: &[u8]) -> Result<Self> {
+        let in_band: Vec<&[u8]> =
+            self.nals(sample).into_iter().filter(|n| n.first().is_some_and(|&h| self.is_parameter_set(self.nal_type(h)))).map(without_trailing_zeros).collect();
+        let kind = |n: &[u8]| n.first().map(|&h| self.nal_type(h));
+        if self.codec == NalCodec::H264 && in_band.iter().any(|n| !matches!(kind(n), Some(7 | 8))) {
+            return Err(CodecError::Unsupported("in-band H.264 SPS extension or subset SPS".into()));
+        }
+        let mut sets: Vec<Vec<u8>> = self.parameter_sets.iter().filter(|p| !in_band.iter().any(|n| kind(n) == kind(p))).cloned().collect();
+        sets.extend(in_band.iter().filter(|n| !n.is_empty()).map(|n| n.to_vec()));
+        // record order: H.264 SPS, PPS; HEVC VPS, SPS, PPS (the type numbers ascend that way)
+        sets.sort_by_key(|n| kind(n));
+        match self.codec {
+            NalCodec::H264 => Self::h264(self.length_size, sets),
+            NalCodec::Hevc => Self::hevc(self.length_size, self.highest_tid, sets),
+        }
     }
 
     /// NAL unit types of a sample (stops at the first malformed length prefix).
@@ -438,6 +484,54 @@ mod tests {
         assert_eq!(info.nal_types(&s), vec![21]);
         assert!(info.is_irap(&s));
         assert!(!info.is_irap(&[0, 0, 0, 2, 1 << 1, 1]));
+    }
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    fn avcc(sps: &[u8], pps: &[u8]) -> Vec<u8> {
+        let mut r = vec![1, sps[1], sps[2], sps[3], 0xff, 0xe1];
+        r.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+        r.extend_from_slice(sps);
+        r.push(1);
+        r.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+        r.extend_from_slice(pps);
+        r
+    }
+
+    fn sample(nals: &[&[u8]]) -> Vec<u8> {
+        let mut v = Vec::new();
+        for n in nals {
+            v.extend_from_slice(&(n.len() as u32).to_be_bytes());
+            v.extend_from_slice(n);
+        }
+        v
+    }
+
+    #[test]
+    fn in_band_parameter_sets_replace_those_of_their_kind() {
+        // the two SPS / PPS pairs of a screen recording concatenated with ffmpeg (1080p Main):
+        // the second SPS adds VUI timing
+        let (sps1, pps1) = (hex("274d0028ab403c0113f2a0"), hex("28ee3c80"));
+        let (sps2, pps2) = (hex("674d402891a01e0089f96100000300010002bf200f1832a0"), hex("68ef0fc8"));
+        let idr = [0x65, 0x88, 0x84];
+        let info = NalStreamInfo::from_avcc(&avcc(&sps1, &pps1)).unwrap();
+        let stream = StreamInfo::Nal(info.clone());
+        let s = sample(&[&sps2, &pps2, &idr]);
+        assert!(stream.parameters_changed(&s));
+        let StreamInfo::Nal(new) = stream.with_in_band_parameters(&s).unwrap() else { panic!("NAL stream") };
+        assert_eq!(new.parameter_sets, vec![sps2.clone(), pps2.clone()]);
+        assert_eq!((new.coded, new.crop, new.length_size), ((1920, 1088), (0, 0, 1920, 1080), 4));
+        assert!(!StreamInfo::Nal(new.clone()).parameters_changed(&s), "the new sets are the stream's now");
+        assert!(StreamInfo::Nal(new).parameters_changed(&sample(&[&sps1, &pps1, &idr])), "and the old ones a change back");
+        // a PPS alone keeps the SPS; the record order holds whatever the sample's order
+        let pps_only = info.with_in_band_parameter_sets(&sample(&[&pps2, &idr])).unwrap();
+        assert_eq!(pps_only.parameter_sets, vec![sps1.clone(), pps2.clone()]);
+        assert_eq!(info.with_in_band_parameter_sets(&sample(&[&pps2, &sps2, &idr])).unwrap().parameter_sets, vec![sps2.clone(), pps2.clone()]);
+        // an SPS extension, a damaged SPS: errors (the caller continues in software)
+        assert!(info.with_in_band_parameter_sets(&sample(&[&[0x6d, 0x00], &idr])).is_err());
+        assert!(info.with_in_band_parameter_sets(&sample(&[&sps2[..3], &pps2, &idr])).is_err());
     }
 
     #[test]

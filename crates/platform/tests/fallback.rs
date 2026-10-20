@@ -1,9 +1,9 @@
 //! [`HybridDecoder`] fallback on every platform, with a stand-in "hardware" decoder (our software
 //! decoder that starts failing after N samples, as a lost hardware session does): the output must
 //! be exactly the software decoder's, whatever sample the failure hits. Also: in-band parameter
-//! sets that differ from the sample entry's switch to software; identical ones do not; and a
-//! damaged sample that the hardware decoded but the software decoder rejects, inside the replayed
-//! run, loses no picture.
+//! sets that differ from the sample entry's switch to software unless they arrive at an IDR and
+//! the hardware decoder takes them; identical ones do not; and a damaged sample that the hardware
+//! decoded but the software decoder rejects, inside the replayed run, loses no picture.
 
 mod common;
 
@@ -107,6 +107,72 @@ fn changed_in_band_parameter_sets_switch_to_software() {
     let out = decode_all(&mut d, &changed);
     assert!(!d.is_hardware(), "changed SPS: software");
     assert_same("changed SPS", &out, &decode_all(filmcraft_codecs::software_video_decoder(&s.entry).unwrap().as_mut(), &changed));
+}
+
+/// A stand-in hardware decoder that can be set up for new parameters ([`VideoDecoder::reconfigure`]):
+/// counts how often it was.
+struct Reconfigurable {
+    inner: Box<dyn VideoDecoder>,
+    reconfigured: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl VideoDecoder for Reconfigurable {
+    fn decode(&mut self, sample: &[u8], pts: i64) -> Result<Vec<DecodedFrame>> {
+        self.inner.decode(sample, pts)
+    }
+    fn flush(&mut self) -> Vec<DecodedFrame> {
+        self.inner.flush()
+    }
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+    fn name(&self) -> &str {
+        "stand-in hardware"
+    }
+    fn reconfigure(&mut self, _info: &filmcraft_codecs::hw::StreamInfo) -> Result<()> {
+        self.reconfigured.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// New in-band parameter sets at an IDR are offered to a hardware decoder that can take them, and
+/// decoding stays in hardware (also when the same sets come back after a seek); the same change
+/// on a picture that is not a restart point still switches to software.
+#[test]
+fn changed_parameter_sets_at_an_idr_stay_in_hardware_that_takes_them() {
+    let ff = filmcraft_testkit::require_ffmpeg!();
+    let Some(path) = named(&ff, "h264_high.mp4") else { return };
+    let s = read_stream(&path);
+    let info = NalStreamInfo::from_entry(&s.entry).unwrap().unwrap();
+    // the same SPS values with another nal_ref_idc: a change for the byte compare, not for decoding
+    let mut sps = info.parameter_sets[0].clone();
+    sps[0] ^= 0x40;
+    let with_sps = |sample: &[u8]| {
+        let mut v = (sps.len() as u32).to_be_bytes().to_vec();
+        v.extend_from_slice(&sps);
+        v.extend_from_slice(sample);
+        v
+    };
+    let k = (1..s.samples.len()).find(|&i| s.sync[i]).unwrap();
+    for (at, hardware) in [(k, true), (k + 1, false)] {
+        let stream: Vec<_> = s.samples.iter().enumerate().map(|(i, (x, p))| (if i == at { with_sps(x) } else { x.clone() }, *p)).collect();
+        let reference = decode_all(filmcraft_codecs::software_video_decoder(&s.entry).unwrap().as_mut(), &stream);
+        let reconfigured = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hw = Reconfigurable { inner: filmcraft_codecs::software_video_decoder(&s.entry).unwrap(), reconfigured: reconfigured.clone() };
+        let mut d = HybridDecoder::new(Box::new(hw), s.entry.clone(), info.clone());
+        let out = decode_all(&mut d, &stream);
+        let what = format!("new SPS at sample {at}");
+        assert_eq!(d.is_hardware(), hardware, "{what}: stays in hardware only at a restart point");
+        assert_eq!(reconfigured.load(std::sync::atomic::Ordering::Relaxed), usize::from(hardware), "{what}: reconfigured");
+        assert_same(&what, &out, &reference);
+        if hardware {
+            // after a seek the decoder is back at the sample entry's sets: the change is offered again
+            d.reset();
+            assert_same(&format!("{what} after a reset"), &decode_all(&mut d, &stream), &reference);
+            assert!(d.is_hardware());
+            assert_eq!(reconfigured.load(std::sync::atomic::Ordering::Relaxed), 2, "{what}: reconfigured after the reset");
+        }
+    }
 }
 
 /// Like [`Failing`], but tolerant of one damaged sample the way a GPU can be: at `damaged_at` it

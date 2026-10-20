@@ -57,7 +57,8 @@ Registering a hardware decoder never makes a file undecodable, and never changes
   a Direct3D 11 texture: Microsoft's decoder MFTs quietly decode in software when DXVA is not
   available, and a system-memory picture is treated as a failure.
 - A hardware decoder that fails mid-stream (decode error, session invalidated by a GPU change or
-  sleep, in-band parameter sets that differ from the sample entry) becomes the software decoder
+  sleep, in-band parameter sets that differ from the sample entry and that it cannot be
+  reconfigured for at an IDR) becomes the software decoder
   for that stream without the caller noticing: `HybridDecoder` replays the samples since the last
   restart point through it and drops pictures already returned. It is logged and counted
   (`perf.stats` `decode.hardware.fallbacks`).

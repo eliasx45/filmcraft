@@ -259,7 +259,9 @@ file ──► codecs (MP4/MOV, MKV, audio)        demux + decode, GOP-aware see
   aspect, random-access and disposable answers come from the same helpers as the software
   decoders (`video::vui_color`, `sar_par`, `h264_disposable`, `hevc_disposable`), so the two are
   interchangeable (bit-exact in the parity tests). If the hardware fails mid-stream (decode error,
-  session lost to a GPU change or sleep, changed in-band parameter sets), the hybrid builds
+  session lost to a GPU change or sleep, changed in-band parameter sets it cannot take: new sets
+  on an IDR are first offered to it with `VideoDecoder::reconfigure`, which VideoToolbox
+  answers with a new format description or session), the hybrid builds
   `codecs::software_video_decoder` (built-in factories only), replays the samples since the last
   restart point and continues in software for that instance; it is logged and counted. A source
   already open keeps its decoder when the setting changes, until it is reopened. `perf.stats`
