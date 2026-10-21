@@ -18,7 +18,11 @@ pub const FILMCRAFT_PANEL: &[Entry] = &[
     ("edit.undo", "Left", "History"),
     ("edit.redo", "Right", "History"),
     ("sequence.close", "Cmd+W", "Timeline"),
-    // Effect Controls: = / - / \ zoom its keyframe area and graphs.
+    // Effect Controls: 1 / 2 ease the selected keyframes in or out (with none selected the key
+    // goes on to its application meaning: camera select, step back…); the key position, so an
+    // AZERTY 1 works unshifted. = / - / \ zoom its keyframe area and graphs.
+    ("keyframes.easeIn", "Physical+1", "Effect Controls"),
+    ("keyframes.easeOut", "Physical+2", "Effect Controls"),
     ("effectControls.graphZoomIn", "=", "Effect Controls"),
     ("effectControls.graphZoomOut", "-", "Effect Controls"),
     ("effectControls.graphZoomToFit", "\\", "Effect Controls"),

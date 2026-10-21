@@ -1,13 +1,20 @@
 //! Atomic movement of keys across effect/mask parameters; the common timeline delta keeps
 //! relative timing intact, including at the clip boundaries. Selection itself is a UI concern.
+//!
+//! Also Ease In / Ease Out / Easy Ease (`keyframes.easeIn` / `easeOut` / `easyEase`, 1 / 2 in
+//! Effect Controls and Shift+F9 / Cmd+Shift+F9 / F9 as in After Effects): ease one side (or both)
+//! of the given keyframes, across parameters and clips, as one undo step.
 use std::collections::{BTreeMap, HashSet};
 
-use filmcraft_project::{ClipId, Keyframe, Param, Sequence, TrackItem};
+use filmcraft_project::{ClipId, Interpolation, Keyframe, Param, Sequence, TrackItem};
 use filmcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{Result, Session, commands::bad};
+use crate::{
+    Result, Session,
+    commands::{CommandSpec, bad, has_seq},
+};
 
 const COMMAND: &str = "effects.moveKeyframes";
 const MAX_KEYS: usize = 4096;
@@ -26,13 +33,17 @@ struct Key {
 type Lane = (u64, usize, Option<usize>, String);
 
 fn param_mut<'a>(sequence: &'a mut Sequence, lane: &Lane) -> Result<&'a mut Param> {
-    let (_, it) = sequence.find_item_mut(ClipId(lane.0)).ok_or_else(|| bad(COMMAND, "clip does not exist"))?;
-    let effect = it.effects.get_mut(lane.1).ok_or_else(|| bad(COMMAND, "effect does not exist"))?;
+    param_mut_for(COMMAND, sequence, lane)
+}
+
+fn param_mut_for<'a>(command: &str, sequence: &'a mut Sequence, lane: &Lane) -> Result<&'a mut Param> {
+    let (_, it) = sequence.find_item_mut(ClipId(lane.0)).ok_or_else(|| bad(command, "clip does not exist"))?;
+    let effect = it.effects.get_mut(lane.1).ok_or_else(|| bad(command, "effect does not exist"))?;
     match lane.2 {
         Some(mask) => effect.masks.get_mut(mask).and_then(|m| m.param_mut(&lane.3)),
         None => effect.params.get_mut(&lane.3),
     }
-    .ok_or_else(|| bad(COMMAND, "parameter does not exist"))
+    .ok_or_else(|| bad(command, "parameter does not exist"))
 }
 
 fn direction(it: &TrackItem) -> f64 {
@@ -106,6 +117,120 @@ pub(crate) fn move_many(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     Ok(json!({"delta":delta,"keyframes":keys}))
+}
+
+// ------------------------------------------------------------------ Ease In / Ease Out / Easy Ease
+
+pub(crate) const EASE_IN: &str = "keyframes.easeIn";
+pub(crate) const EASE_OUT: &str = "keyframes.easeOut";
+pub(crate) const EASY_EASE: &str = "keyframes.easyEase";
+/// The influence an eased side gets, with a flat (speed 0) handle: After Effects' Easy Ease 33.33 %.
+pub const EASE_INFLUENCE: f64 = 1.0 / 3.0;
+const EASE_PARAMS: &str = r#"{"keyframes":[{"clip":id,"effect":index,"param":str,"mask":n?,"time":mediaTicks}]?}"#;
+
+/// Which sides of a keyframe its interpolation eases: (incoming, outgoing). Hold and Linear ease
+/// neither; the Bezier kinds ease both.
+fn eased_sides(i: Interpolation) -> (bool, bool) {
+    match i {
+        Interpolation::Linear | Interpolation::Hold => (false, false),
+        Interpolation::EaseIn => (true, false),
+        Interpolation::EaseOut => (false, true),
+        Interpolation::Bezier | Interpolation::AutoBezier | Interpolation::ContinuousBezier => (true, true),
+    }
+}
+
+/// The interpolation that eases exactly these sides.
+fn easing(incoming: bool, outgoing: bool) -> Interpolation {
+    match (incoming, outgoing) {
+        (false, false) => Interpolation::Linear,
+        (true, false) => Interpolation::EaseIn,
+        (false, true) => Interpolation::EaseOut,
+        (true, true) => Interpolation::Bezier,
+    }
+}
+
+/// `k` with its incoming (`ease_in`) and/or outgoing (`ease_out`) side eased; the other side keeps
+/// its ease (Ease In on an Ease Out keyframe makes it Bezier, eased both ways). A Hold keyframe
+/// stops holding: FilmCraft's interpolation is one per keyframe, and an ease is not a hold.
+pub fn eased(k: &Keyframe, ease_in: bool, ease_out: bool) -> Keyframe {
+    let (i, o) = eased_sides(k.interp);
+    let mut out = k.clone();
+    out.interp = easing(i || ease_in, o || ease_out);
+    if ease_in {
+        out.in_influence = EASE_INFLUENCE;
+    }
+    if ease_out {
+        out.out_influence = EASE_INFLUENCE;
+    }
+    out
+}
+
+fn ease_many(s: &mut Session, p: &Value, command: &str, label: &str, ease_in: bool, ease_out: bool) -> Result<Value> {
+    let raw = match p.get("keyframes") {
+        Some(Value::Array(a)) => a,
+        None | Some(Value::Null) => return Err(bad(command, "no keyframes are selected")),
+        Some(_) => return Err(bad(command, "`keyframes` must be a list")),
+    };
+    if raw.is_empty() {
+        return Err(bad(command, "no keyframes are selected"));
+    }
+    if raw.len() > MAX_KEYS {
+        return Err(bad(command, "keyframe count must be between 1 and 4096"));
+    }
+    let keys: Vec<Key> = serde_json::from_value(Value::Array(raw.clone())).map_err(|_| bad(command, "invalid keyframe reference"))?;
+    // check every reference before changing anything: no partial edits
+    let q = s.active_sequence().ok_or(crate::EngineError::NoSequence)?;
+    let mut unique = HashSet::new();
+    let mut changes = 0usize;
+    for key in &keys {
+        if key.param.len() > 256 || !unique.insert(key.clone()) {
+            return Err(bad(command, "duplicate or invalid keyframe reference"));
+        }
+        let (_, it) = q.find_item(ClipId(key.clip)).ok_or_else(|| bad(command, "clip does not exist"))?;
+        let effect = it.effects.get(key.effect).ok_or_else(|| bad(command, "effect does not exist"))?;
+        let param = match key.mask {
+            Some(mask) => effect.masks.get(mask).and_then(|m| m.param(&key.param)),
+            None => effect.params.get(&key.param),
+        }
+        .ok_or_else(|| bad(command, "parameter does not exist"))?;
+        let k = param.keyframes.iter().find(|k| k.time == key.time).ok_or_else(|| bad(command, "keyframe does not exist"))?;
+        if eased(k, ease_in, ease_out) != *k {
+            changes += 1;
+        }
+    }
+    if changes == 0 {
+        return Ok(json!({"eased": 0, "keyframes": keys}));
+    }
+    s.edit_sequence(label, |sequence, _, _| {
+        for key in &keys {
+            let param = param_mut_for(command, sequence, &(key.clip, key.effect, key.mask, key.param.clone()))?;
+            let k = param.keyframes.iter_mut().find(|k| k.time == key.time).ok_or_else(|| bad(command, "keyframe does not exist"))?;
+            *k = eased(k, ease_in, ease_out);
+        }
+        Ok(())
+    })?;
+    Ok(json!({"eased": changes, "keyframes": keys}))
+}
+
+fn ease_in(s: &mut Session, p: &Value) -> Result<Value> {
+    ease_many(s, p, EASE_IN, "Ease In", true, false)
+}
+
+fn ease_out(s: &mut Session, p: &Value) -> Result<Value> {
+    ease_many(s, p, EASE_OUT, "Ease Out", false, true)
+}
+
+fn easy_ease(s: &mut Session, p: &Value) -> Result<Value> {
+    ease_many(s, p, EASY_EASE, "Easy Ease", true, true)
+}
+
+/// The keyframe easing commands. They take the keyframes to ease; from the UI (keys, menus) they
+/// get the keyframes selected in Effect Controls.
+pub(crate) fn commands() -> Vec<CommandSpec> {
+    fn spec(id: &'static str, label: &'static str, shortcut: &'static str, run: fn(&mut Session, &Value) -> Result<Value>) -> CommandSpec {
+        CommandSpec { id, label, menu: &[], shortcut: Some(shortcut), params: EASE_PARAMS, enabled: has_seq, run, journal: true }
+    }
+    vec![spec(EASE_IN, "Ease In", "Shift+F9", ease_in), spec(EASE_OUT, "Ease Out", "Cmd+Shift+F9", ease_out), spec(EASY_EASE, "Easy Ease", "F9", easy_ease)]
 }
 
 #[cfg(test)]
@@ -213,6 +338,81 @@ mod tests {
             for (old, new) in keys.iter().zip(result["keyframes"].as_array().unwrap()) {
                 let diff = new["time"].as_i64().unwrap() - old["time"].as_i64().unwrap();
                 assert_eq!(diff, delta.0 * 2 * if reverse { -1 } else { 1 });
+            }
+        }
+    }
+
+    fn keyframe(s: &Session, key: &Value) -> Keyframe {
+        values(s, key).into_iter().find(|k| k.time.0 == key["time"].as_i64().unwrap()).unwrap()
+    }
+
+    /// Ease In / Ease Out / Easy Ease ease the given keyframes across parameters as one undo
+    /// step: the eased side gets After Effects' 33.33 % influence (flat handle, speed 0) and the
+    /// other side keeps its ease, so Ease In then Ease Out is Easy Ease.
+    #[test]
+    fn easing_selected_keyframes_changes_their_interpolation_in_one_undo_step() {
+        let (mut s, keys) = fixture();
+        let project = s.project.clone();
+        let undo = s.history.undo.len();
+        let r = s.execute(EASE_IN, json!({"keyframes":keys})).unwrap();
+        assert_eq!(r["eased"], 3);
+        assert_eq!(s.history.undo.len(), undo + 1, "one undo step for every parameter");
+        for key in &keys {
+            let k = keyframe(&s, key);
+            assert_eq!(k.interp, Interpolation::EaseIn);
+            assert!((k.in_influence - EASE_INFLUENCE).abs() < 1e-12);
+        }
+        s.execute(EASE_OUT, json!({"keyframes":[keys[0]]})).unwrap();
+        assert_eq!(keyframe(&s, &keys[0]).interp, Interpolation::Bezier, "eased in and out");
+        assert!((keyframe(&s, &keys[0]).out_influence - EASE_INFLUENCE).abs() < 1e-12);
+        assert_eq!(keyframe(&s, &keys[1]).interp, Interpolation::EaseIn, "only the given keyframes change");
+        s.undo();
+        s.undo();
+        assert_eq!(serde_json::to_value(&s.project).unwrap(), serde_json::to_value(&project).unwrap());
+
+        // Easy Ease: both sides; the curve leaves the first scale keyframe with speed 0
+        s.execute(EASY_EASE, json!({"keyframes":keys})).unwrap();
+        for key in &keys {
+            assert_eq!(keyframe(&s, key).interp, Interpolation::Bezier);
+        }
+        let it = s.active_sequence().unwrap().find_item(ClipId(keys[0]["clip"].as_u64().unwrap())).unwrap().1;
+        let scale = &it.effects[keys[0]["effect"].as_u64().unwrap() as usize].params["scale"];
+        let (a, b) = (&scale.keyframes[0], &scale.keyframes[1]);
+        if let (Some(va), Some(vb)) = (a.value.as_f64(), b.value.as_f64())
+            && (vb - va).abs() > 1e-9
+        {
+            let step = Tick((b.time - a.time).0 / 100);
+            let near = scale.value_at(a.time + step).as_f64().unwrap();
+            assert!(((near - va) / (vb - va)).abs() < 0.01, "flat start: {near} after {va}");
+        }
+        // already eased: no change, no undo step
+        let n = s.history.undo.len();
+        assert_eq!(s.execute(EASY_EASE, json!({"keyframes":keys})).unwrap()["eased"], 0);
+        assert_eq!(s.history.undo.len(), n);
+    }
+
+    /// No keyframes, a missing or repeated one, or a hostile list: an error and no partial edit.
+    #[test]
+    fn easing_refuses_bad_keyframe_lists_without_partial_edits() {
+        let (mut s, keys) = fixture();
+        let before = s.project.clone();
+        let undo = s.history.undo.len();
+        let mut missing = keys[1].clone();
+        missing["time"] = json!(-1);
+        for request in [
+            json!({}),
+            json!({"keyframes":null}),
+            json!({"keyframes":[]}),
+            json!({"keyframes":"all"}),
+            json!({"keyframes":[keys[0], missing]}),
+            json!({"keyframes":[keys[0], keys[0]]}),
+            json!({"keyframes":vec![keys[0].clone();MAX_KEYS+1]}),
+            json!({"keyframes":[{"clip":u64::MAX,"effect":u64::MAX,"param":"scale","time":i64::MIN}]}),
+        ] {
+            for id in [EASE_IN, EASE_OUT, EASY_EASE] {
+                assert!(s.execute(id, request.clone()).is_err(), "{id} {request}");
+                assert!(Arc::ptr_eq(&before, &s.project));
+                assert_eq!(s.history.undo.len(), undo);
             }
         }
     }

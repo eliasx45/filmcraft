@@ -1557,6 +1557,9 @@ impl FilmcraftApp {
         // Timeline's `Delete` (Clear) swallows the app-wide `Shift+Delete` (Ripple Delete) (#680).
         let focused = self.ui.focused.title();
         let mut fire = Vec::new();
+        // Ease In / Ease Out (1 / 2 with Effect Controls focused) need selected keyframes; without
+        // any, the key goes on to its next binding (camera select, step back…)
+        let has_keyframes = !self.ui.keyframe_selection.is_empty();
         ctx.input_mut(|i| {
             let modifiers = i.modifiers;
             // With no text on the system clipboard, egui-winit drops the Ctrl+V press but still
@@ -1589,6 +1592,9 @@ impl FilmcraftApp {
             let mut candidates: Vec<&menus::KeyBinding> = panel.chain(app_wide).collect();
             candidates.sort_by_key(|b| std::cmp::Reverse((menus::specificity(b.0), b.4)));
             for (m, k, id, _, physical) in candidates {
+                if !has_keyframes && panels::effect_controls::eases_keyframes(id) {
+                    continue;
+                }
                 // With a text field focused, an unmodified key belongs to the field (and to the input
                 // method composing in it), not to a tool shortcut: `J`, `Z`, `R`, `A`… are the keys
                 // Vietnamese Telex combines into diacritics (#243). Chords with a modifier stay:

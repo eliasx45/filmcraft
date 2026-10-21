@@ -3469,6 +3469,8 @@ fn build() -> Vec<CommandSpec> {
     v.extend(crate::voiceover::commands());
     v.extend(crate::narration::commands());
     v.extend(crate::keyboard::commands());
+    // Ease In / Ease Out / Easy Ease on the given (in the UI: the selected) keyframes
+    v.extend(crate::keyframe_move::commands());
     v.extend(crate::project_panel::commands());
     v.extend(crate::media_browser::commands());
     v.extend(crate::paste_media::commands());

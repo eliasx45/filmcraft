@@ -185,6 +185,15 @@ pub fn invoke(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut params:
     if id == "edit.selectAll" && (crate::panels::graphics::select_all_edited_text(app) || crate::panels::effect_controls::select_all_keyframes(app)) {
         return Ok(Value::Null);
     }
+    // Ease In / Ease Out / Easy Ease (1 / 2 in Effect Controls, F9…) ease the keyframes selected in
+    // Effect Controls, in every parameter and clip, unless the call names its own keyframes
+    if crate::panels::effect_controls::eases_keyframes(id) && params.get("keyframes").is_none_or(Value::is_null) {
+        let keys = serde_json::to_value(&app.ui.keyframe_selection).map_err(|e| e.to_string())?;
+        if !params.is_object() {
+            params = json!({});
+        }
+        params["keyframes"] = keys;
+    }
     if filmcraft_engine::source_monitor::source_command(id) && targets_source(app, &params) && params.get("target").is_none() {
         let object = params.as_object_mut().ok_or("command parameters must be an object")?;
         object.insert("target".into(), json!("source"));

@@ -754,6 +754,26 @@ pub(crate) fn param_row(
     }
 }
 
+const EASE_IN: &str = "keyframes.easeIn";
+const EASE_OUT: &str = "keyframes.easeOut";
+const EASY_EASE: &str = "keyframes.easyEase";
+
+/// Ease In / Ease Out / Easy Ease: they act on the keyframes selected here (`menus::invoke` passes
+/// them), and their keys (1 / 2 with the panel focused) do nothing else while none is selected,
+/// so 1 / 2 keep their application meaning (camera select, step) then.
+pub fn eases_keyframes(id: &str) -> bool {
+    matches!(id, EASE_IN | EASE_OUT | EASY_EASE)
+}
+
+/// An easing command's key as the menu shows it: the Effect Controls one, else the application's.
+fn ease_shortcut(app: &FilmcraftApp, id: &str) -> Option<String> {
+    let b = &app.session.shortcuts.bindings;
+    b.iter()
+        .find(|b| b.command == id && b.panel.as_deref() == Some("Effect Controls"))
+        .or_else(|| b.iter().find(|b| b.command == id && b.panel.is_none()))
+        .map(|b| crate::menus::shortcut_text(&b.keys))
+}
+
 /// Shared by the lane diamonds and graph points: commands use media time and preserve the mask.
 fn keyframe_menu(app: &mut FilmcraftApp, ui: &mut egui::Ui, target: KeyframeRef, actions: &mut Vec<(String, Value)>) {
     let mut params = json!({"clip": target.clip, "effect": target.effect, "param": target.param, "mediaTime": target.time.0});
@@ -776,6 +796,22 @@ fn keyframe_menu(app: &mut FilmcraftApp, ui: &mut egui::Ui, target: KeyframeRef,
             let mut params = params.clone();
             params["interpolation"] = json!(key);
             actions.push(("effects.setInterpolation".into(), params));
+            ui.close();
+        }
+    }
+    // Ease In / Ease Out / Easy Ease ease one side or both, keeping the other side's ease: on the
+    // selection when the keyframe is selected, else on this keyframe
+    ui.separator();
+    let keys = if app.ui.keyframe_selection.contains(&target) { app.ui.keyframe_selection.clone() } else { vec![target.clone()] };
+    for (label, id) in [(tl!("Ease In"), EASE_IN), (tl!("Ease Out"), EASE_OUT), (tl!("Easy Ease"), EASY_EASE)] {
+        let mut button = egui::Button::new(label);
+        if let Some(key) = ease_shortcut(app, id) {
+            button = button.shortcut_text(key);
+        }
+        let response = ui.add(button);
+        app.auto.add(&format!("effectControls.keyframeMenu.{id}"), response.rect, label);
+        if response.clicked() {
+            actions.push((id.into(), json!({"keyframes": &keys})));
             ui.close();
         }
     }

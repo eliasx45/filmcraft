@@ -336,3 +336,66 @@ fn elias_azerty_zoom_uses_physical_keys_and_fit_works_from_timeline() {
     d.key("Shift+F");
     assert_eq!(d.app().ui.program.zoom, None);
 }
+
+/// With Effect Controls focused, 1 / 2 ease the selected keyframes in / out (one side each, so 1
+/// then 2 is Easy Ease) and = / - / \ zoom the keyframe area. With no keyframe selected, 1 / 2
+/// keep their application meaning: Select Camera 1 / 2 (here: no multi-camera clip, it says so).
+#[test]
+fn one_and_two_ease_selected_keyframes_else_select_a_camera() {
+    use filmcraft_project::{ClipId, Interpolation};
+    let mut d = Driver::new();
+    let seq = d.exec("sequence.inspect", json!({}));
+    let clip = seq["video"][0]["items"][0]["clip"].as_u64().unwrap();
+    d.exec("timeline.select", json!({"clips": [clip]}));
+    let (start, duration) = {
+        let it = d.app().session.active_sequence().unwrap().find_item(ClipId(clip)).unwrap().1;
+        (it.start.0, it.duration.0)
+    };
+    for k in [1, 2] {
+        d.exec("playhead.set", json!({"time": start + duration * k / 3}));
+        d.exec("effects.addKeyframe", json!({"clip": clip, "effect": "motion", "param": "scale"}));
+    }
+    let scale = |d: &Driver| {
+        let it = d.app().session.active_sequence().unwrap().find_item(ClipId(clip)).unwrap().1;
+        let effect = it.effects.iter().position(|e| e.effect == "motion").unwrap();
+        (effect, it.effects[effect].params["scale"].keyframes.clone())
+    };
+    let (effect, keys) = scale(&d);
+    assert_eq!(keys.len(), 2);
+    let selection: Vec<Value> = keys.iter().map(|k| json!({"clip": clip, "effect": effect, "param": "scale", "time": k.time.0})).collect();
+    d.focus("Effect Controls");
+
+    // nothing selected: 1 is Select Camera 1, the keyframes stay linear
+    d.ok("ui.set", json!({"keyframeSelection": []}));
+    d.harness.state_mut().ui.status.clear();
+    d.key("1");
+    assert!(d.app().ui.status.contains("multi-camera"), "1 selects a camera: {}", d.app().ui.status);
+    assert!(scale(&d).1.iter().all(|k| k.interp == Interpolation::Linear));
+
+    // both selected: 1 eases them in, 2 eases them out too (each one undo step)
+    d.ok("ui.set", json!({"keyframeSelection": selection}));
+    d.harness.state_mut().ui.status.clear();
+    let undo = d.app().session.history.undo.len();
+    d.key("1");
+    assert!(scale(&d).1.iter().all(|k| k.interp == Interpolation::EaseIn), "{:?}", scale(&d).1);
+    assert_eq!(d.app().session.history.undo.len(), undo + 1);
+    d.key("2");
+    assert!(scale(&d).1.iter().all(|k| k.interp == Interpolation::Bezier), "{:?}", scale(&d).1);
+    assert!(!d.app().ui.status.contains("multi-camera"));
+
+    // selection cleared again: 2 is Select Camera 2
+    d.ok("ui.set", json!({"keyframeSelection": []}));
+    d.key("2");
+    assert!(d.app().ui.status.contains("multi-camera"), "2 selects a camera: {}", d.app().ui.status);
+
+    // = / - / \ zoom the panel's keyframe area (the Timeline's zoom stays)
+    let pps = d.app().ui.timeline.target_pps;
+    d.key("=");
+    assert!(d.app().ui.ec_graph.time_zoom() > 1.0);
+    assert_eq!(d.app().ui.timeline.target_pps, pps);
+    d.key("-");
+    assert_eq!(d.app().ui.ec_graph.time_zoom(), 1.0);
+    d.key("=");
+    d.key("\\");
+    assert!(d.app().ui.ec_graph.is_fit());
+}
