@@ -213,6 +213,16 @@ pub fn handle(app: &mut FilmcraftApp, ctx: &egui::Context, req: &ControlRequest)
                     Err(e) => return err(format!("`keyframeSelection`: {e}")),
                 }
             }
+            // Effect Controls zoom (`ec_graph` in `ui.inspect`: time_zoom, time_start, values,
+            // height), merged into the current one; the panel sanitises every number
+            if let Some(patch) = p.get("ecGraph") {
+                let mut cur = serde_json::to_value(&app.ui.ec_graph).unwrap_or_default();
+                merge(&mut cur, patch);
+                match serde_json::from_value(cur) {
+                    Ok(g) => app.ui.ec_graph = g,
+                    Err(e) => return err(format!("bad `ecGraph`: {e}")),
+                }
+            }
             if let Some(v) = p.get("safeMargins").and_then(Value::as_bool) {
                 app.ui.program.safe_margins = v;
             }

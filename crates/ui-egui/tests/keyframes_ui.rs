@@ -727,3 +727,56 @@ fn a_line_separates_added_effects_from_the_fixed_ones() {
     );
     assert!(tint[1] > blur[1], "one line, above all the added effects");
 }
+
+/// Effect Controls zoom. It had none: the keyframe area always showed the whole clip, the graphs
+/// only fitted their curve, and the panel's scroll area took every wheel. Now Cmd + wheel over the
+/// keyframe area zooms its time axis about the pointer (lanes and graphs together, the rows stay
+/// put), Alt + wheel over a value graph zooms that graph's values, the line under the velocity
+/// graph drags the graphs taller, and a double-click on empty graph space fits everything again.
+#[test]
+fn effect_controls_graphs_zoom_with_the_wheel_resize_and_fit_on_double_click() {
+    let (mut d, clip) = Driver::demo();
+    for (seconds, value) in [(0.5, 40.0), (2.5, 80.0)] {
+        d.seek(seconds);
+        d.exec("effects.addKeyframe", json!({"clip": clip.id, "effect": "motion", "param": "scale"}));
+        d.exec("effects.setParam", json!({"clip": clip.id, "effect": "motion", "param": "scale", "value": value}));
+    }
+    d.click("effectControls.motion.scale.graphs");
+    let times: Vec<i64> = d.parameter(&clip, "motion", "scale").keyframes.iter().map(|k| k.time.0).collect();
+    let point = |d: &mut Driver, t: i64| d.rect(&format!("effectControls.scale.graph.keyframe.{t}"));
+    let graph = d.rect("effectControls.scale.graph");
+    let gap = point(&mut d, times[1])[0] - point(&mut d, times[0])[0];
+    assert!(gap > 0.0);
+
+    // Cmd + wheel near the graph's left edge: the time axis zooms about the pointer
+    d.ok("ui.scroll", json!({"id": "effectControls.scale.graph", "fx": 0.02, "dy": 60.0, "modifiers": {"command": true}}));
+    d.frames(3);
+    let z = d.harness.state().ui.ec_graph.time_zoom();
+    assert!(z > 1.2, "Cmd + wheel zooms time: {z}");
+    let zoomed = point(&mut d, times[1])[0] - point(&mut d, times[0])[0];
+    assert!((zoomed / gap - z).abs() < 0.05, "keyframes spread with the zoom: {gap} → {zoomed} at {z}×");
+    assert_eq!(d.rect("effectControls.scale.graph")[1], graph[1], "the rows don't scroll");
+
+    // Alt + wheel over the graph: its value axis zooms, nothing else
+    d.ok("ui.scroll", json!({"id": "effectControls.scale.graph", "fy": 0.5, "dy": 60.0, "modifiers": {"alt": true}}));
+    d.frames(3);
+    let views = d.harness.state().ui.ec_graph.values.clone();
+    assert_eq!(views.len(), 1, "{views:?}");
+    assert!(views.values().all(|v| v.zoom > 1.2), "{views:?}");
+    assert_eq!(d.harness.state().ui.ec_graph.time_zoom(), z);
+    assert_eq!(d.rect("effectControls.scale.graph")[1], graph[1], "the rows don't scroll");
+
+    // drag the line under the velocity graph: the graphs get taller
+    let grip = d.rect("effectControls.scale.graph.resize");
+    let from = egui::pos2((grip[0] + grip[2] / 2.0) as f32, (grip[1] + grip[3] / 2.0) as f32);
+    d.gesture(from, from + egui::vec2(0.0, 40.0), egui::Modifiers::NONE, None);
+    let taller = d.rect("effectControls.scale.graph");
+    assert!(taller[3] > graph[3] + 30.0, "{graph:?} → {taller:?}");
+
+    // a double-click on empty graph space fits it all again
+    d.ok("ui.click", json!({"id": "effectControls.scale.graph", "fx": 0.97, "fy": 0.97, "count": 2}));
+    d.frames(3);
+    assert!(d.harness.state().ui.ec_graph.is_fit(), "{:?}", d.harness.state().ui.ec_graph);
+    let fitted = point(&mut d, times[1])[0] - point(&mut d, times[0])[0];
+    assert!((fitted - gap).abs() < 1.0);
+}

@@ -15,6 +15,8 @@ use crate::theme::Tokens;
 #[path = "effect_controls_selection.rs"]
 mod selection;
 pub(crate) use selection::Interaction;
+#[path = "effect_controls_zoom.rs"]
+pub mod zoom;
 
 const ROW_H: f32 = 22.0;
 /// The narrowest the effect list and the keyframe area can be dragged (#643): the list's rows are
@@ -172,7 +174,13 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     ui.painter().rect_filled(lane, 0.0, t.tl_bg);
     let ph = app.session.playhead();
     let dur = it.duration.0.max(1) as f64;
-    let lx = |tk: Tick| -> f32 { lane.min.x + (((tk - it.start).0 as f64 / dur) as f32).clamp(0.0, 1.0) * lane.width() };
+    // zoom: Cmd/Ctrl + wheel or a pinch over the keyframe area zooms its time axis about the
+    // pointer, a sideways swipe scrolls it; Alt + wheel over a graph zooms its values (graph_rows).
+    // The rows' scroll area must not take those wheels, or it scrolls the rows instead.
+    let wheel_scrolls_rows = zoom::wheel(app, ui, lane);
+    // the clip's whole duration is laid out over `tl`: the lane itself, wider when zoomed
+    let tl = app.ui.ec_graph.time_rect(lane);
+    let lx = |tk: Tick| -> f32 { tl.min.x + (((tk - it.start).0 as f64 / dur) as f32).clamp(0.0, 1.0) * tl.width() };
     let rate = seq.settings.frame_rate;
     let ruler = Rect::from_min_max(lane.min, pos2(lane.max.x, lane.min.y + RULER_H));
     let bar = Rect::from_min_max(pos2(lane.min.x, ruler.max.y + 4.0), pos2(lane.max.x, ruler.max.y + 4.0 + CLIP_BAR_H));
@@ -187,7 +195,8 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     // scrollbar sits at the panel's right edge (#643)
     let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(body.min, pos2(lane.max.x, body.max.y))).id_salt("ec-body"));
     bui.set_clip_rect(Rect::from_min_max(body.min, pos2(rect.max.x, body.max.y)));
-    let scroll_out = egui::ScrollArea::vertical().id_salt("ec-scroll").auto_shrink([false, false]).show(&mut bui, |bui| {
+    let rows_source = egui::containers::scroll_area::ScrollSource { mouse_wheel: wheel_scrolls_rows, ..Default::default() };
+    let scroll_out = egui::ScrollArea::vertical().id_salt("ec-scroll").auto_shrink([false, false]).scroll_source(rows_source).show(&mut bui, |bui| {
         for (clip, it, kind) in &clips {
             let clip = *clip;
             let (hr, _) = bui.allocate_exact_size(vec2(body.width(), 18.0), Sense::hover());
@@ -302,7 +311,8 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     // the ruler and the clip's bar, painted after the rows so rows scrolled up under them (their
     // lines and keyframes) stay hidden
     ui.painter().rect_filled(Rect::from_min_max(lane.min, pos2(lane.max.x, bar.max.y)), 0.0, t.tl_bg);
-    paint_ruler(ui.painter(), ruler, &it, rate, seq.settings.drop_frame, &t);
+    let ruler_view = Rect::from_min_max(pos2(tl.min.x, ruler.min.y), pos2(tl.max.x, ruler.max.y));
+    paint_ruler_view(ui.painter(), ruler, ruler_view, &it, rate, seq.settings.drop_frame, &t);
     ui.painter().rect_filled(bar.shrink2(vec2(0.0, 2.0)), 2.0, t.clip_bar_bg);
     ui.painter().with_clip_rect(bar).text(pos2(bar.min.x + 4.0, bar.center().y), Align2::LEFT_CENTER, &it.name, Tokens::ui(10.0), t.text);
     // click or drag anywhere on the ruler (or the bar) to move the playhead (after the rows, which
@@ -311,7 +321,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     if (sresp.dragged() || sresp.clicked())
         && let Some(pos) = sresp.interact_pointer_pos()
     {
-        let f = ((pos.x - lane.min.x) / lane.width()).clamp(0.0, 1.0) as f64;
+        let f = ((pos.x - tl.min.x) / tl.width().max(1.0)).clamp(0.0, 1.0) as f64;
         let tk = rate.snap_nearest(it.start + Tick((f * it.duration.0 as f64) as i64));
         app.stop();
         app.session.set_playhead(tk);
@@ -326,7 +336,8 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     ui.painter().line_segment([pos2(split + 1.5, rect.min.y), pos2(split + 1.5, rect.max.y - 26.0)], Stroke::new(1.0, dcol));
     app.auto.add("effectControls.divider", divider, "divider");
     // playhead: a handle on the ruler and a line down the lane, while it is on the clip
-    if ph >= it.start && ph <= it.end() {
+    // (off the keyframe area while it is zoomed in on another part of the clip)
+    if ph >= it.start && ph <= it.end() && (lane.min.x - 1.0..=lane.max.x + 1.0).contains(&lx(ph)) {
         let px = lx(ph);
         let (top, tip) = (ruler.max.y - 13.0, ruler.max.y);
         let head = vec![pos2(px - 5.0, top), pos2(px + 5.0, top), pos2(px + 5.0, tip - 5.0), pos2(px, tip), pos2(px - 5.0, tip - 5.0)];
@@ -390,10 +401,21 @@ fn seq_name(app: &FilmcraftApp) -> String {
 
 /// The keyframe lane's time ruler: ticks and sequence timecode across the clip's stretch of the
 /// timeline (the lane shows exactly the clip, so the ruler starts at the clip's start).
+#[cfg(test)]
 fn paint_ruler(p: &egui::Painter, ruler: Rect, it: &TrackItem, rate: filmcraft_time::FrameRate, drop_frame: bool, t: &Tokens) {
-    let p = p.with_clip_rect(ruler);
+    paint_ruler_view(p, ruler, ruler, it, rate, drop_frame, t);
+}
+
+/// [`paint_ruler`] while the keyframe area is zoomed: the clip is laid out over `view` (wider than
+/// `shown`, the visible ruler), and only the ticks from the left of `shown` on are drawn.
+fn paint_ruler_view(p: &egui::Painter, shown: Rect, ruler: Rect, it: &TrackItem, rate: filmcraft_time::FrameRate, drop_frame: bool, t: &Tokens) {
+    let p = p.with_clip_rect(shown);
     let dur = it.duration.0.max(1) as f64;
     let frame_px = ruler.width() as f64 * rate.frame_duration().0.max(1) as f64 / dur;
+    // the clip time at the visible left edge, so a deep zoom starts counting there
+    let skipped = f64::from((shown.min.x - ruler.min.x) / ruler.width());
+    let skipped = if skipped.is_finite() { skipped.clamp(0.0, 1.0) } else { 0.0 };
+    let first_shown = rate.frame_at(Tick(it.start.0.saturating_add((skipped * dur) as i64))).saturating_sub(1);
     let base = rate.timecode_base();
     let steps = [
         1,
@@ -417,7 +439,7 @@ fn paint_ruler(p: &egui::Painter, ruler: Rect, it: &TrackItem, rate: filmcraft_t
     // labels far enough apart to read; the small ticks divide the labelled ones evenly
     let label_step = steps.iter().copied().find(|s| *s > 0 && *s as f64 * frame_px >= 80.0);
     let minor = steps.iter().copied().find(|s| *s > 0 && *s as f64 * frame_px >= 8.0 && label_step.is_none_or(|l| l % s == 0));
-    let (f0, f1) = (rate.frame_at(it.start), rate.frame_at(it.end()));
+    let (f0, f1) = (rate.frame_at(it.start).max(first_shown), rate.frame_at(it.end()));
     let base_y = ruler.max.y - 1.0;
     for (step, h, labelled) in [(minor, 3.0, false), (label_step, 7.0, true)] {
         let Some(step) = step else { continue };
@@ -704,17 +726,20 @@ pub(crate) fn param_row(
     if param.is_animated() {
         let y = r.center().y;
         let dur = it.duration.0.max(1) as f64;
+        // the clip laid out at the keyframe area's zoom; keyframes scrolled off it aren't drawn
+        let view = app.ui.ec_graph.time_rect(*lane);
         for k in &param.keyframes {
             let tl = timeline_time_of(it, k.time);
             let f = ((tl - it.start).0 as f64 / dur) as f32;
-            if !(-0.01..=1.01).contains(&f) {
+            let x = view.min.x + f * view.width();
+            if !(-0.01..=1.01).contains(&f) || !(lane.min.x - 8.0..=lane.max.x + 8.0).contains(&x) {
                 continue;
             }
             let id = egui::Id::new(("kf", clip.0, idx, pkey, k.time.0));
-            let original = Rect::from_center_size(pos2(lane.min.x + f * lane.width(), y), vec2(15.0, 15.0));
+            let original = Rect::from_center_size(pos2(x, y), vec2(15.0, 15.0));
             let resp = ui.interact(original.expand(2.0), id, Sense::click_and_drag());
             let reference = KeyframeRef { clip: clip.0, effect: idx, param: pd.id.to_string(), mask, time: k.time };
-            let kr = keys.key(app, ui, reference.clone(), it, *lane, original, &resp, k.interp);
+            let kr = keys.key(app, ui, reference.clone(), it, view, original, &resp, k.interp);
             app.auto.add(&format!("effectControls.{}.{}.keyframe.{}", e.effect, pkey, k.time.0), kr, "keyframe");
             let selected = app.ui.keyframe_selection.contains(&reference);
             let col = if selected { t.hot_text } else { Color32::from_rgb(0xb0, 0xb0, 0xb0) };
@@ -1100,19 +1125,27 @@ pub(crate) fn graph_rows(
         v
     };
     let t = app.tokens;
-    let (vr, _) = ui.allocate_exact_size(vec2(body.width(), 110.0), Sense::hover());
-    let (velr, _) = ui.allocate_exact_size(vec2(body.width(), 64.0), Sense::hover());
+    // zoom (effect_controls_zoom.rs): the clip is laid out over `view`, the keyframe area's time
+    // zoom; the value axis shows `zoom.value_range` of the range that fits the visible curve
+    let view = app.ui.ec_graph.time_rect(*lane);
+    let (t0, t1) = (app.ui.ec_graph.time_start(), app.ui.ec_graph.time_start() + 1.0 / app.ui.ec_graph.time_zoom());
+    let vkey = zoom::value_key(&graph_key(clip, idx, pd.id), mask);
+    let (vr, _) = ui.allocate_exact_size(vec2(body.width(), app.ui.ec_graph.graph_height()), Sense::hover());
+    let (velr, _) = ui.allocate_exact_size(vec2(body.width(), app.ui.ec_graph.velocity_height()), Sense::hover());
     row_line(ui, velr, lane, &t);
     let speed = it.speed.abs().max(1e-6);
     let dur = it.duration.0.max(1) as f64;
     let to_media = |f: f64| it.source_in + Tick((f * dur * speed) as i64);
     let to_f = |m: Tick| ((m - it.source_in).0 as f64 / speed / dur) as f32;
-    let x_of = |f: f32| lane.min.x + f * lane.width();
-    // samples: one row of curve values per sample (a point's NaN "auto" coordinate is skipped)
+    let x_of = |f: f32| view.min.x + f * view.width();
+    // samples across the visible part of the clip: one row of curve values per sample (a point's
+    // NaN "auto" coordinate is skipped)
     let n = (lane.width() / 2.0).max(8.0) as usize;
-    let vals: Vec<Vec<f64>> = (0..=n).map(|i| graph_components(&param.value_at(to_media(i as f64 / n as f64)))).collect();
+    let sample_f = |i: usize| t0 + (t1 - t0) * i as f64 / n as f64;
+    let vals: Vec<Vec<f64>> = (0..=n).map(|i| graph_components(&param.value_at(to_media(sample_f(i))))).collect();
     let curves = graph_components(&param.value).len();
-    let at_keys: Vec<Vec<f64>> = param.keyframes.iter().map(|k| graph_components(&k.value)).collect();
+    let at_keys: Vec<Vec<f64>> =
+        param.keyframes.iter().filter(|k| (t0 - 1e-9..=t1 + 1e-9).contains(&f64::from(to_f(k.time)))).map(|k| graph_components(&k.value)).collect();
     let (mut lo, mut hi) = vals.iter().chain(&at_keys).flatten().filter(|v| v.is_finite()).fold((f64::MAX, f64::MIN), |(a, b), v| (a.min(*v), b.max(*v)));
     if lo > hi {
         (lo, hi) = (0.0, 0.0);
@@ -1128,20 +1161,29 @@ pub(crate) fn graph_rows(
         hi = hi.min(max);
     }
     // While the graph stays open its range only widens: refitted to the keyframes, a keyframe
-    // dragged off the top or bottom edge was drawn back on that edge, the curve unchanged (#1918)
+    // dragged off the top or bottom edge was drawn back on that edge, the curve unchanged (#1918).
+    // A new time view (zoom, scroll) or a fit refits it to the curve it shows.
     let range_id = egui::Id::new(("kfg-range", clip.0, idx, mask, pd.id));
     let frame = ui.ctx().cumulative_frame_nr();
-    if let Some((a, b, seen)) = ui.data(|d| d.get_temp::<(f64, f64, u64)>(range_id))
+    let seen_view = (t0.to_bits(), t1.to_bits(), app.ui.ec_graph.refits);
+    if let Some((a, b, seen, was)) = ui.data(|d| d.get_temp::<(f64, f64, u64, (u64, u64, u64))>(range_id))
         && frame.saturating_sub(seen) <= 1
+        && was == seen_view
     {
         (lo, hi) = (lo.min(a), hi.max(b));
     }
-    ui.data_mut(|d| d.insert_temp(range_id, (lo, hi, frame)));
+    ui.data_mut(|d| d.insert_temp(range_id, (lo, hi, frame, seen_view)));
+    let fit = (lo, hi);
     let area = Rect::from_min_max(pos2(lane.min.x, vr.min.y + 4.0), pos2(lane.max.x, vr.max.y - 4.0));
+    // Alt + wheel over the graph zooms its values about the pointer
+    let shown = app.ui.ec_graph.value_range(&vkey, fit);
+    zoom::value_wheel(app, ui, area, &vkey, fit, shown);
+    let (lo, hi) = app.ui.ec_graph.value_range(&vkey, fit);
     let y_of = |v: f64| area.max.y - ((v - lo) / (hi - lo)) as f32 * area.height();
     let v_of = |y: f32| lo + ((area.max.y - y) / area.height()) as f64 * (hi - lo);
     let p = ui.painter();
     p.rect_filled(area, 0.0, t.keyframe_plot_bg);
+    app.auto.add(&format!("effectControls.{}.graph", pd.id), area, "value graph");
     for g in 1..4 {
         let y = area.min.y + area.height() * g as f32 / 4.0;
         p.line_segment([pos2(area.min.x, y), pos2(area.max.x, y)], Stroke::new(1.0, t.keyframe_plot_grid));
@@ -1156,13 +1198,15 @@ pub(crate) fn graph_rows(
         p.text(pos2(vr.min.x + 44.0, area.center().y + 14.0), Align2::LEFT_CENTER, "X", Tokens::ui(10.5), curve_color(0));
         p.text(pos2(vr.min.x + 58.0, area.center().y + 14.0), Align2::LEFT_CENTER, "Y", Tokens::ui(10.5), curve_color(1));
     }
+    // curves, keyframes and handles stay inside the plots (zoomed in, they reach past them)
+    let pc = p.with_clip_rect(Rect::from_min_max(pos2(lane.min.x, vr.min.y), pos2(lane.max.x, velr.max.y)));
     for c in 0..curves {
         let line: Vec<Pos2> =
-            vals.iter().enumerate().filter_map(|(i, v)| v.get(c).filter(|v| v.is_finite()).map(|v| pos2(x_of(i as f32 / n as f32), y_of(*v)))).collect();
-        p.add(egui::Shape::line(line, Stroke::new(1.5, curve_color(c))));
+            vals.iter().enumerate().filter_map(|(i, v)| v.get(c).filter(|v| v.is_finite()).map(|v| pos2(x_of(sample_f(i) as f32), y_of(*v)))).collect();
+        pc.add(egui::Shape::line(line, Stroke::new(1.5, curve_color(c))));
     }
     // velocity (units per second, derivative of the sampled value; a point's speed along its path)
-    let secs = (dur * speed / filmcraft_time::TICKS_PER_SECOND as f64 / n as f64).max(1e-9);
+    let secs = (dur * speed * (t1 - t0) / filmcraft_time::TICKS_PER_SECOND as f64 / n as f64).max(1e-9);
     let vel: Vec<f64> = vals
         .windows(2)
         .map(|w| {
@@ -1177,18 +1221,36 @@ pub(crate) fn graph_rows(
     let vmax = vel.iter().filter(|v| v.is_finite()).fold(1e-6f64, |a, v| a.max(v.abs())) * 1.15;
     let varea = Rect::from_min_max(pos2(lane.min.x, velr.min.y + 2.0), pos2(lane.max.x, velr.max.y - 4.0));
     p.rect_filled(varea, 0.0, t.keyframe_plot_bg);
+    app.auto.add(&format!("effectControls.{}.graph.velocity", pd.id), varea, "velocity graph");
     let vy = |v: f64| varea.center().y - (v / vmax) as f32 * varea.height() / 2.0;
     p.line_segment([pos2(varea.min.x, varea.center().y), pos2(varea.max.x, varea.center().y)], Stroke::new(1.0, t.keyframe_plot_axis));
-    let vline: Vec<Pos2> = vel.iter().enumerate().filter(|(_, v)| v.is_finite()).map(|(i, v)| pos2(x_of((i as f32 + 0.5) / n as f32), vy(*v))).collect();
-    p.add(egui::Shape::line(vline, Stroke::new(1.2, Color32::from_rgb(0xd0, 0xa0, 0x40))));
+    let vline: Vec<Pos2> =
+        vel.iter().enumerate().filter(|(_, v)| v.is_finite()).map(|(i, v)| pos2(x_of(((sample_f(i) + sample_f(i + 1)) / 2.0) as f32), vy(*v))).collect();
+    pc.add(egui::Shape::line(vline, Stroke::new(1.2, Color32::from_rgb(0xd0, 0xa0, 0x40))));
     p.text(pos2(velr.min.x + 44.0, varea.center().y), Align2::LEFT_CENTER, tl!("Velocity"), Tokens::ui(11.0), t.text_dim);
     p.text(pos2(velr.max.x - 30.0, varea.min.y + 6.0), Align2::RIGHT_CENTER, format!("{vmax:.1}/s"), Tokens::ui(10.0), t.text_dim);
-    let p = p.clone();
+    // drag the line under the velocity graph to make the graphs taller (all of them, as one size)
+    let grip = Rect::from_min_max(pos2(vr.min.x, velr.max.y - 3.0), pos2(lane.max.x, velr.max.y + 3.0));
+    let gresp = ui.interact(grip, egui::Id::new(("kfg-resize", clip.0, idx, mask, pd.id)), Sense::drag()).on_hover_cursor(egui::CursorIcon::ResizeVertical);
+    app.auto.add(&format!("effectControls.{}.graph.resize", pd.id), grip, "graph height");
+    if gresp.dragged() {
+        app.ui.ec_graph.resize(gresp.drag_delta().y);
+    }
+    if gresp.hovered() || gresp.dragged() {
+        p.line_segment([pos2(lane.min.x, velr.max.y), pos2(lane.max.x, velr.max.y)], Stroke::new(2.0, t.accent));
+    }
+    // a double-click on empty graph space fits the graphs again (points and handles are checked
+    // below, as they are drawn)
+    let double_clicked = ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary))
+        && ui.ctx().pointer_interact_pos().is_some_and(|q| (area.contains(q) || varea.contains(q)) && ui.clip_rect().contains(q));
+    let mut on_point = false;
+    let label_painter = p.clone();
+    let p = pc;
     // keyframes + handles
     let ks = &param.keyframes;
     for (i, k) in ks.iter().enumerate() {
         let f = to_f(k.time);
-        if !(-0.01..=1.01).contains(&f) {
+        if !(-0.01..=1.01).contains(&f) || !(lane.min.x - 8.0..=lane.max.x + 8.0).contains(&x_of(f)) {
             continue;
         }
         let eases_out =
@@ -1206,6 +1268,7 @@ pub(crate) fn graph_rows(
             let c = pos2(x_of(f), y_of(v) + dy);
             let r = Rect::from_center_size(c, vec2(10.0, 10.0));
             let resp = ui.interact(r.expand(2.0), id, Sense::click_and_drag());
+            on_point |= resp.contains_pointer();
             resp.context_menu(|ui| {
                 keyframe_menu(app, ui, KeyframeRef { clip: clip.0, effect: idx, param: pd.id.to_string(), mask, time: k.time }, actions);
             });
@@ -1229,6 +1292,7 @@ pub(crate) fn graph_rows(
                 p.line_segment([c, hp], Stroke::new(1.0, t.plot_handle_dim));
                 p.circle_filled(hp, 3.5, t.keyframe_handle);
                 let hr = ui.interact(Rect::from_center_size(hp, vec2(10.0, 10.0)), hid.with("h"), Sense::drag());
+                on_point |= hr.contains_pointer();
                 if hr.dragged_by(egui::PointerButton::Primary) {
                     let nx = graph_drag_offset(ui, &hr, vec2(hdx, 0.0)).x;
                     ui.data_mut(|d| d.insert_temp(hid, nx));
@@ -1249,7 +1313,7 @@ pub(crate) fn graph_rows(
             if resp.dragged_by(egui::PointerButton::Primary) {
                 let ny = graph_drag_offset(ui, &resp, vec2(0.0, dy)).y;
                 ui.data_mut(|d| d.insert_temp(id, ny));
-                p.text(c + vec2(8.0, -10.0), Align2::LEFT_BOTTOM, format!("{:.dec$}", v_of(c.y)), Tokens::ui(10.5), t.hot_text);
+                label_painter.text(c + vec2(8.0, -10.0), Align2::LEFT_BOTTOM, format!("{:.dec$}", v_of(c.y)), Tokens::ui(10.5), t.hot_text);
             }
             // egui ends a drag on Escape: that stop abandons it (#580)
             if resp.drag_stopped() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -1273,6 +1337,9 @@ pub(crate) fn graph_rows(
                 ));
             }
         }
+    }
+    if double_clicked && !on_point {
+        app.ui.ec_graph.fit();
     }
 }
 

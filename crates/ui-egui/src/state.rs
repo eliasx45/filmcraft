@@ -460,6 +460,9 @@ pub struct UiState {
     /// share of the panel). Dragging the divider sets it (#643).
     #[serde(default)]
     pub effect_controls_split: f32,
+    /// Effect Controls: the keyframe area's time zoom, the graphs' value zoom and height.
+    #[serde(default)]
+    pub ec_graph: crate::panels::effect_controls::zoom::GraphView,
     pub show_menu_bar: bool,
     /// The header bar (Home, Import, Edit, Export, workspaces). An app that embeds FilmCraft can hide it.
     #[serde(default = "shown")]
@@ -977,6 +980,7 @@ impl Default for UiState {
             lumetri_grid_folder: None,
             collapsed_fx: vec![],
             effect_controls_split: 0.0,
+            ec_graph: Default::default(),
             show_menu_bar: true,
             show_header: true,
             show_status_bar: true,

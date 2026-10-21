@@ -18,6 +18,10 @@ pub const FILMCRAFT_PANEL: &[Entry] = &[
     ("edit.undo", "Left", "History"),
     ("edit.redo", "Right", "History"),
     ("sequence.close", "Cmd+W", "Timeline"),
+    // Effect Controls: = / - / \ zoom its keyframe area and graphs.
+    ("effectControls.graphZoomIn", "=", "Effect Controls"),
+    ("effectControls.graphZoomOut", "-", "Effect Controls"),
+    ("effectControls.graphZoomToFit", "\\", "Effect Controls"),
 ];
 
 /// Premiere Pro's default keyboard (macOS) mapped onto FilmCraft commands. FilmCraft Default takes
