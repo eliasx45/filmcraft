@@ -575,6 +575,32 @@ pub fn linked_roll_pairs(seq: &filmcraft_project::Sequence, left: ClipId, right:
     pairs
 }
 
+/// Unlink `clips` (Clip ▸ Unlink): every clip sharing a link with one of them loses it too,
+/// whatever its enabled state, so no partner is left holding a link of one, and any link the
+/// sequence holds on a single clip (a partner left behind by an older Unlink, or by deleting the
+/// other half) is cleared as well. One pass, so it is one undo step with the caller's edit.
+pub(crate) fn unlink_clips(q: &mut filmcraft_project::Sequence, clips: &[ClipId]) {
+    let links: std::collections::HashSet<u64> = clips.iter().filter_map(|c| q.find_item(*c).and_then(|(_, i)| i.link)).collect();
+    let mut members: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    for i in q.all_tracks().flat_map(|t| &t.items) {
+        if let Some(l) = i.link
+            && !links.contains(&l)
+        {
+            let n = members.entry(l).or_insert(0);
+            *n = n.saturating_add(1);
+        }
+    }
+    for t in q.all_tracks_mut() {
+        for i in &mut t.items {
+            if let Some(l) = i.link
+                && (links.contains(&l) || members.get(&l).is_some_and(|n| *n < 2))
+            {
+                i.link = None;
+            }
+        }
+    }
+}
+
 /// Expand a clip selection with linked partners (when linked selection is on).
 pub fn with_links(s: &Session, clips: &[ClipId]) -> Vec<ClipId> {
     let Some(seq) = s.active_sequence() else { return clips.to_vec() };
@@ -1870,14 +1896,13 @@ fn build() -> Vec<CommandSpec> {
         }),
         cmd!("clip.link", "Link", ["Clip"], Some("Cmd+L"), r#"{"clips":[id]?}"#, has_selection, |s, p| {
             let sel = clips_p(s, p);
-            let linked = sel.iter().all(|c| s.active_sequence().and_then(|q| q.find_item(*c)).is_some_and(|(_, i)| i.link.is_some()));
+            // Unlink when any selected clip is linked, as the clip menu (which then reads "Unlink")
+            // and Premiere do: a selection that also holds unlinked clips (an adjustment layer, a
+            // clip unlinked earlier) used to fall through to Link and re-link the pairs instead
+            let linked = sel.iter().any(|c| s.active_sequence().and_then(|q| q.find_item(*c)).is_some_and(|(_, i)| i.link.is_some()));
             s.edit_sequence(if linked { "Unlink" } else { "Link" }, |q, ctx, _| {
                 if linked {
-                    for c in &sel {
-                        if let Some((_, i)) = q.find_item_mut(*c) {
-                            i.link = None;
-                        }
-                    }
+                    unlink_clips(q, &sel);
                 } else {
                     // each selected clip with its track kind, worked out once
                     type Spec = (ClipId, filmcraft_project::ItemId, filmcraft_time::TimeRange);

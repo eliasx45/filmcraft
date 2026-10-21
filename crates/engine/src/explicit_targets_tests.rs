@@ -307,3 +307,55 @@ fn link_leaves_clips_without_a_partner_unlinked() {
     assert_eq!(clip(&s, v1).unwrap().link, None, "v1 has no overlapping audio in the selection");
     assert_eq!(clip(&s, a2).unwrap().link, None, "a2 has no overlapping video in the selection");
 }
+
+/// Unlink on a selection that mixes linked pairs (one picture disabled) with clips that are not
+/// linked (as in a sequence where the clips around a stretch were unlinked earlier, or an
+/// adjustment layer is picked up by the marquee) unlinks the pairs, in one undo step. It used to
+/// read the mixed selection as "not all linked" and re-link the pairs under new link ids, so the
+/// clip menu's "Unlink" seemed to do nothing on that stretch.
+#[test]
+fn unlink_a_mixed_selection_unlinks_its_pairs_whatever_their_enabled_state() {
+    let mut s = demo();
+    let (v, a) = (v1(&s), a1(&s));
+    let (v0, v1, v2, a0, a1, a2) = (v[0].id, v[1].id, v[2].id, a[0].id, a[1].id, a[2].id);
+    for (pic, sound) in [(v0, a0), (v1, a1)] {
+        let l = clip(&s, pic).unwrap().link;
+        assert!(l.is_some() && l == clip(&s, sound).unwrap().link, "demo pairs start linked");
+    }
+    // the third pair is already unlinked; the second picture is disabled with Linked Selection off
+    s.execute("clip.link", json!({"clips": [v2.0, a2.0]})).unwrap();
+    assert_eq!((clip(&s, v2).unwrap().link, clip(&s, a2).unwrap().link), (None, None));
+    s.execute("sequence.linkedSelection", json!({"on": false})).unwrap();
+    s.execute("clip.enable", json!({"clips": [v1.0]})).unwrap();
+    s.execute("sequence.linkedSelection", json!({"on": true})).unwrap();
+    assert!(!clip(&s, v1).unwrap().enabled && clip(&s, a1).unwrap().enabled);
+    let before = [v0, v1, a0, a1].map(|c| clip(&s, c).unwrap().link);
+
+    let r = s.execute("clip.link", json!({"clips": [v0.0, a0.0, v1.0, a1.0, v2.0, a2.0]})).unwrap();
+    assert_eq!(r["linked"], false, "a selection holding linked clips unlinks");
+    for c in [v0, v1, v2, a0, a1, a2] {
+        assert_eq!(clip(&s, c).unwrap().link, None, "{c:?} unlinked");
+    }
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!([v0, v1, a0, a1].map(|c| clip(&s, c).unwrap().link), before, "one undo step restores every link");
+}
+
+/// Unlinking one half of a pair (Linked Selection off, or the clip named alone) unlinks its
+/// partner too, and clears a link left on a single clip, instead of leaving the partner holding a
+/// link of one that still reads as linked.
+#[test]
+fn unlink_one_half_clears_its_partner_and_dangling_links() {
+    let mut s = demo();
+    let (v, a) = (v1(&s), a1(&s));
+    let (v0, v2, a0, a2) = (v[0].id, v[2].id, a[0].id, a[2].id);
+    // a link held by one clip only: unlink the third pair, then link its picture on its own
+    s.execute("clip.link", json!({"clips": [v2.0, a2.0]})).unwrap();
+    s.execute("clip.link", json!({"clips": [v2.0]})).unwrap();
+    assert!(clip(&s, v2).unwrap().link.is_some());
+    s.execute("sequence.linkedSelection", json!({"on": false})).unwrap();
+    s.execute("timeline.select", json!({"clips": [v0.0]})).unwrap();
+    assert_eq!(s.execute("clip.link", json!({})).unwrap()["linked"], false);
+    assert_eq!((clip(&s, v0).unwrap().link, clip(&s, a0).unwrap().link), (None, None), "the sound is unlinked with its picture");
+    assert_eq!(clip(&s, v2).unwrap().link, None, "a link of one is cleared");
+    assert_eq!(clip(&s, a2).unwrap().link, None);
+}
