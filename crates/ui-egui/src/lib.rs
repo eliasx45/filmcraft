@@ -129,8 +129,8 @@ pub struct AudioDevices {
 #[derive(Default)]
 pub struct HostHooks {
     pub pick_files: Option<Box<dyn FnMut(&[&str]) -> Vec<String>>>,
-    /// The cursor in physical screen pixels. Where the windowing layer reports no pointer while files are dragged in from the OS (Windows), a drop is placed where this says it landed.
-    pub cursor_screen_position: Option<Box<dyn Fn() -> Option<(i32, i32)>>>,
+    /// The cursor in physical screen pixels, given the window's native pixels per point (macOS reports points and scales them by it). Where the windowing layer reports no pointer while files are dragged in from the OS (Windows, macOS), a drop is placed where this says it landed.
+    pub cursor_screen_position: Option<Box<dyn Fn(f32) -> Option<(i32, i32)>>>,
     pub pick_save: Option<Box<dyn FnMut(&str) -> Option<String>>>,
     pub pick_open_project: Option<Box<dyn FnMut() -> Option<String>>>,
     /// Save dialog with a filter: (filter name, extensions, suggested file name) → path. The
@@ -1488,14 +1488,17 @@ impl FilmcraftApp {
     }
 
     /// Where files dragged in from the OS are over the window. The OS reports no cursor motion during such a drag
-    /// (winit, Windows), so ask it through the host hook, else use the last pointer position egui saw.
+    /// (winit on Windows and macOS), so ask it through the host hook, else use the last pointer position egui saw.
     fn drop_pointer(&self, ctx: &egui::Context) -> Option<egui::Pos2> {
+        // The hook scales by the window's native scale (what winit scales the window's position by);
+        // the result is divided by the zoomed pixels per point, as egui divides that position.
+        let (ppp, native_ppp, content_min) = ctx.input(|i| (i.pixels_per_point, i.viewport().native_pixels_per_point, i.viewport().inner_rect.map(|r| r.min)));
         let os_pointer = self
             .hooks
             .cursor_screen_position
             .as_ref()
-            .and_then(|f| f())
-            .and_then(|px| ctx.input(|i| i.viewport().inner_rect.map(|r| screen_px_to_ui(px, i.pixels_per_point, r.min))));
+            .zip(content_min)
+            .and_then(|(f, min)| f(native_ppp.unwrap_or(ppp)).map(|px| screen_px_to_ui(px, ppp, min)));
         os_pointer.or_else(|| ctx.input(|i| i.pointer.hover_pos().or(i.pointer.latest_pos())))
     }
 
@@ -2849,8 +2852,11 @@ mod voiceover_playback_tests {
 
 /// A physical-pixel screen position as a point in the window's UI space, given the window's content origin in points.
 ///
-/// Assumes the whole virtual screen uses the window's `pixels_per_point`: with monitors of mixed
-/// DPI the point can be off when the cursor and the window's origin are on different monitors.
+/// `px` must be in the pixels the window's inner position is in (winit: points × the native scale),
+/// and `pixels_per_point` is egui's zoomed one, as egui divides that position by it. On Windows the
+/// virtual screen is in per-monitor pixels, so with monitors of mixed DPI the point can be off when
+/// the cursor and the window's origin are on different monitors; macOS's global space is in points
+/// and the hook scales them by the window's own factor, so it is exact there.
 fn screen_px_to_ui(px: (i32, i32), pixels_per_point: f32, content_min: egui::Pos2) -> egui::Pos2 {
     let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 { pixels_per_point } else { 1.0 };
     egui::pos2(px.0 as f32 / ppp - content_min.x, px.1 as f32 / ppp - content_min.y)
@@ -2864,6 +2870,23 @@ mod screen_px_tests {
     fn maps_screen_pixels_into_the_window() {
         let p = screen_px_to_ui((1300, 900), 2.0, egui::pos2(100.0, 50.0));
         assert_eq!((p.x, p.y), (550.0, 400.0));
+    }
+
+    /// macOS: a Retina window (native scale 2) at (240, 120) global points with Settings ▸ UI Scale
+    /// zooming 1.5x. winit puts the window at 240 × 2 px and egui divides that by 2 × 1.5, so the
+    /// cursor's points must be scaled by the native 2 (what the app passes the hook), not by 3.
+    #[test]
+    fn mac_cursor_points_scaled_by_the_native_scale_land_under_the_cursor_with_ui_zoom() {
+        let (native, zoom) = (2.0_f32, 1.5_f32);
+        let window_pts = egui::vec2(240.0, 120.0);
+        let content_min = (window_pts * native / (native * zoom)).to_pos2();
+        let at = egui::pos2(500.0, 300.0);
+        let cursor_pts = window_pts + at.to_vec2() * zoom;
+        let points = (f64::from(cursor_pts.x), f64::from(cursor_pts.y));
+        let px = filmcraft_platform::cursor::points_to_physical_px(points, f64::from(native)).unwrap();
+        assert_eq!(screen_px_to_ui(px, native * zoom, content_min), at);
+        let zoomed = filmcraft_platform::cursor::points_to_physical_px(points, f64::from(native * zoom)).unwrap();
+        assert_ne!(screen_px_to_ui(zoomed, native * zoom, content_min), at, "the zoomed scale misplaces the drop");
     }
 
     #[test]

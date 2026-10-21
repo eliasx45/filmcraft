@@ -307,7 +307,7 @@ fn os_cursor_hook_selects_destination_when_egui_pointer_has_no_motion() {
     let at = point_on_row(&h, "timeline.track.V1.target");
     float_panel(&mut h, "Info", [at.x - 20.0, at.y - 60.0, 320.0, 200.0]);
     // Physical pixels at 1x, with the synthetic viewport origin fixed at zero.
-    h.state_mut().hooks.cursor_screen_position = Some(Box::new(move || Some((at.x.round() as i32, at.y.round() as i32))));
+    h.state_mut().hooks.cursor_screen_position = Some(Box::new(move |_| Some((at.x.round() as i32, at.y.round() as i32))));
     if let Some(viewport) = h.input_mut().viewports.get_mut(&egui::ViewportId::ROOT) {
         viewport.inner_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 980.0)));
     }
@@ -326,4 +326,88 @@ fn os_cursor_hook_selects_destination_when_egui_pointer_has_no_motion() {
     h.input_mut().dropped_files.clear();
     step(&mut h);
     assert_eq!(clip_counts(&h), (1, 0));
+}
+
+/// (video track index, start tick) of every clip on the active sequence's video tracks.
+fn video_placements(h: &Harness<'static, FilmcraftApp>) -> Vec<(usize, i64)> {
+    let q = h.state().session.active_sequence().unwrap();
+    let mut v: Vec<_> = q.video_tracks.iter().enumerate().flat_map(|(t, track)| track.items.iter().map(move |i| (t, i.start.0))).collect();
+    v.sort();
+    v
+}
+
+/// A Finder drag on macOS: winit sends no pointer motion while files hover, so egui's last pointer
+/// is wherever it left the window (here over the header) and the drop point must come from the OS
+/// cursor hook. As in the desktop app, the hook reads the cursor in global display points and
+/// scales them by the scale it is given; winit puts the window at its global points × the native
+/// scale and egui divides that by native × zoom. Covered: 1x, Retina (2x), and Retina with
+/// Settings ▸ UI Scale zooming 1.5x, with the window away from the screen origin. The preview is
+/// drawn and the clip placed where a drop under egui's own pointer would put it, in one undo step;
+/// without the hook the file is only imported (the bug).
+#[test]
+fn finder_drop_on_retina_is_placed_under_the_os_cursor_not_the_stale_pointer() {
+    // the window's content origin on the global display, in points
+    let window_pts = egui::vec2(240.0, 120.0);
+    for (native, zoom) in [(1.0_f32, 1.0_f32), (2.0, 1.0), (2.0, 1.5)] {
+        let settle = |h: &mut Harness<'static, FilmcraftApp>| {
+            if let Some(viewport) = h.input_mut().viewports.get_mut(&egui::ViewportId::ROOT) {
+                viewport.native_pixels_per_point = Some(native);
+                viewport.inner_rect = Some(egui::Rect::from_min_size((window_pts / zoom).to_pos2(), egui::vec2(1600.0, 980.0) / zoom));
+            }
+            h.ctx.set_zoom_factor(zoom);
+            for _ in 0..4 {
+                step(h);
+            }
+        };
+        // where a drop with egui's pointer over the row lands (whole points, so the OS cursor's
+        // pixels are exact and rounding cannot move the drop to another frame)
+        let mut reference = harness();
+        settle(&mut reference);
+        let at = (point_on_row(&reference, "timeline.track.V1.target") + egui::vec2(140.0, 0.0)).round();
+        drop_at(&mut reference, at, &still(&format!("drop_finder_reference_{native}_{zoom}.png")));
+        let want = video_placements(&reference);
+        assert_eq!(want.len(), 1, "status: {}", reference.state().ui.status);
+
+        for with_hook in [false, true] {
+            let mut h = harness();
+            settle(&mut h);
+            assert_eq!((point_on_row(&h, "timeline.track.V1.target") + egui::vec2(140.0, 0.0)).round(), at, "same layout as the reference");
+            let cursor_pts = window_pts + at.to_vec2() * zoom;
+            let scales = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let seen = scales.clone();
+            h.state_mut().hooks.cursor_screen_position = Some(Box::new(move |window_scale: f32| {
+                seen.borrow_mut().push(window_scale);
+                with_hook
+                    .then(|| filmcraft_platform::cursor::points_to_physical_px((f64::from(cursor_pts.x), f64::from(cursor_pts.y)), f64::from(window_scale)))
+                    .flatten()
+            }));
+            // the pointer last seen over the header, then no motion during the OS drag
+            let screen = h.ctx.content_rect();
+            pointer_to(&mut h, egui::pos2(at.x, screen.min.y + 2.0));
+            h.input_mut().hovered_files.push(Default::default());
+            step(&mut h);
+            let preview = h.state().auto.elements.iter().any(|element| element.id == "timeline.fileDropPreview");
+            h.input_mut().hovered_files.clear();
+            let items_before = h.state().session.project.items.len();
+            h.input_mut().dropped_files.push(std::sync::Arc::new(OsFile(still(&format!("drop_finder_{native}_{zoom}_{with_hook}.png")))));
+            step(&mut h);
+            h.input_mut().dropped_files.clear();
+            step(&mut h);
+            assert_eq!(h.state().session.project.items.len(), items_before + 1, "the file is always imported to the bin");
+            assert!(
+                !scales.borrow().is_empty() && scales.borrow().iter().all(|s| *s == native),
+                "the hook gets the native scale, not the zoomed one: {:?}",
+                scales.borrow()
+            );
+            if with_hook {
+                assert!(preview, "{native}x, zoom {zoom}: the drop placeholder is drawn under the OS cursor");
+                assert_eq!(video_placements(&h), want, "{native}x, zoom {zoom}: same track and time as a drop under the pointer");
+                h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+                assert_eq!(clip_counts(&h), (0, 0), "one undo removes the placed clip");
+            } else {
+                assert!(!preview, "{native}x, zoom {zoom}: without the OS cursor the stale pointer previews nothing");
+                assert_eq!(clip_counts(&h), (0, 0), "{native}x, zoom {zoom}: without the OS cursor nothing is placed (the macOS bug)");
+            }
+        }
+    }
 }
