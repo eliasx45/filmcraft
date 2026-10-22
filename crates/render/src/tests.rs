@@ -521,3 +521,27 @@ fn a_reversed_clip_shows_exactly_its_source_range() {
     let all: Vec<i64> = (0..20).flat_map(|f| shown(&p, f, false)).collect();
     assert_eq!(all, (10..=29).rev().collect::<Vec<_>>());
 }
+
+/// A Transform at the end of the stack that moves the picture past the clip's own frame keeps
+/// those pixels for Motion to place (it cut them off: an image sliding in with Transform Position
+/// under a Motion scale-down showed only a strip), on the CPU render and the GPU plan alike.
+#[test]
+fn transform_past_the_clip_bounds_survives_motion_scale() {
+    let (mut p, red, _o, seq, map) = setup();
+    let id = place(&mut p, seq, 0, red, 0, 48);
+    let (_, it) = p.sequence_mut(seq).unwrap().find_item_mut(id).unwrap();
+    it.effect_mut("motion").unwrap().params.get_mut("scale").unwrap().value = ParamValue::Float(50.0);
+    let mut tf = filmcraft_project::find_effect("transform").unwrap().instance();
+    // half the picture moved below the clip's bottom edge (layer y 90..270 of a 180 px frame)
+    tf.params.get_mut("position").unwrap().value = ParamValue::Vec2(filmcraft_geom::Vec2::new(160.0, 180.0));
+    let pos = it.effects.iter().position(|e| e.def().is_some_and(|d| d.intrinsic)).unwrap_or(it.effects.len());
+    it.effects.insert(pos, tf);
+    let cpu = render_sequence(&p, seq, Tick(0), RenderOptions::default(), &map);
+    let planned = plan::execute_cpu(&plan::plan_frame(&p, seq, Tick(0), RenderOptions::default(), &map));
+    for (name, img) in [("cpu", &cpu), ("plan", &planned)] {
+        // Motion at 50 % about the centre maps layer y 90..270 to output y 90..180
+        assert!(img.get(160, 100)[3] > 0.99, "{name}: inside the clip's frame");
+        assert!(img.get(160, 160)[3] > 0.99, "{name}: moved past the clip's frame, still drawn: {:?}", img.get(160, 160));
+        assert_eq!(img.get(160, 60)[3], 0.0, "{name}: the part moved away is empty");
+    }
+}

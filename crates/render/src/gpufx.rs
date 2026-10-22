@@ -248,6 +248,47 @@ fn resample(w: usize, h: usize, m: &Affine, opacity: f32) -> Resample {
     Resample { inv: Some(inv), rect: [x0 as u32, x1 as u32, y0.min(y1) as u32, y1 as u32], opacity }
 }
 
+/// The Transform effect's map of a `w`×`h` working image (working pixels → working pixels) and
+/// its Opacity (0..1) at `cx.t`.
+pub(crate) fn transform_map(e: &EffectInstance, cx: &FxCtx, w: usize, h: usize) -> (Affine, f32) {
+    let img = Image { w, h, px: Vec::new() };
+    let anchor = point(e, "anchor", cx, &img);
+    let pos = point(e, "position", cx, &img);
+    let sh = f(e, "scale_height", cx) as f64 / 100.0;
+    let sw = if b(e, "uniform_scale") { sh } else { f(e, "scale_width", cx) as f64 / 100.0 };
+    let rot = f(e, "rotation", cx) as f64;
+    let skew = (f(e, "skew", cx) as f64).to_radians().tan();
+    let skew_axis = f(e, "skew_axis", cx) as f64;
+    let op = f(e, "opacity", cx) / 100.0;
+    let sk = Affine::rotate_deg(skew_axis).then_apply(&Affine { a: 1.0, b: 0.0, c: skew, d: 1.0, e: 0.0, f: 0.0 }).then_apply(&Affine::rotate_deg(-skew_axis));
+    let m = Affine::translate(pos.x, pos.y)
+        .then_apply(&Affine::rotate_deg(rot))
+        .then_apply(&sk)
+        .then_apply(&Affine::scale(sw, sh))
+        .then_apply(&Affine::translate(-anchor.x, -anchor.y));
+    (m, op)
+}
+
+/// A Transform that ends a clip's effect stack and can be merged into the clip's placement
+/// instead of being resampled into an image of the clip's own size, which would cut off whatever
+/// it moves past the clip's edges (an image sliding in from off-frame showed only a strip): its
+/// map (as [`transform_map`]) and Opacity. None when `e` is not an enabled, unmasked Transform
+/// without shutter-angle motion blur, or when its map is not finite and invertible (hostile
+/// values: the effect then runs as before).
+pub fn mergeable_transform(e: &EffectInstance, cx: &FxCtx, w: usize, h: usize) -> Option<(Affine, f32)> {
+    if !e.enabled || e.effect != "transform" || !e.masks.is_empty() || shutter_blur(e, cx) {
+        return None;
+    }
+    let (m, op) = transform_map(e, cx, w, h);
+    let finite = [m.a, m.b, m.c, m.d, m.e, m.f].iter().all(|v| v.is_finite()) && op.is_finite();
+    (finite && m.inverse().is_some()).then_some((m, op.clamp(0.0, 1.0)))
+}
+
+/// Whether a Transform renders shutter-angle motion blur (`vfx::distort::transform_fx`).
+pub(crate) fn shutter_blur(e: &EffectInstance, cx: &FxCtx) -> bool {
+    b(e, "shutter_override") && f(e, "shutter_angle", cx) > 0.5
+}
+
 /// Whether `Image::transformed` would take its mip (downsample) path for `m` on a `w`×`h` image.
 fn minifies(m: &Affine, w: usize, h: usize) -> bool {
     let sx = (m.a * m.a + m.b * m.b).sqrt();
@@ -389,23 +430,7 @@ impl FxOp {
                 FxOp::crop_rect(w, h, 0.0, 0.0, 0.0, 0.0, amt)
             }
             "transform" => {
-                let img = Image { w, h, px: Vec::new() };
-                let anchor = point(e, "anchor", cx, &img);
-                let pos = point(e, "position", cx, &img);
-                let sh = f(e, "scale_height", cx) as f64 / 100.0;
-                let sw = if b(e, "uniform_scale") { sh } else { f(e, "scale_width", cx) as f64 / 100.0 };
-                let rot = f(e, "rotation", cx) as f64;
-                let skew = (f(e, "skew", cx) as f64).to_radians().tan();
-                let skew_axis = f(e, "skew_axis", cx) as f64;
-                let op = f(e, "opacity", cx) / 100.0;
-                let sk = Affine::rotate_deg(skew_axis)
-                    .then_apply(&Affine { a: 1.0, b: 0.0, c: skew, d: 1.0, e: 0.0, f: 0.0 })
-                    .then_apply(&Affine::rotate_deg(-skew_axis));
-                let m = Affine::translate(pos.x, pos.y)
-                    .then_apply(&Affine::rotate_deg(rot))
-                    .then_apply(&sk)
-                    .then_apply(&Affine::scale(sw, sh))
-                    .then_apply(&Affine::translate(-anchor.x, -anchor.y));
+                let (m, op) = transform_map(e, cx, w, h);
                 if minifies(&m, w, h) {
                     // the CPU's mip path (`Image::transformed` with the forward map; `rect`
                     // u32::MAX marks it): CPU only

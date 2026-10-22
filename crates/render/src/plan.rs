@@ -441,13 +441,28 @@ fn push_item(
                 frame_rate: seq.settings.frame_rate.as_f64(),
                 working: seq.settings.color.working,
             };
-            let ops: Option<Vec<FxOp>> = chain.iter().map(|e| FxOp::eval(e, &cx, lw, lh).filter(FxOp::gpu_ok)).collect();
+            // a Transform ending the stack is merged into the placement, as `item_layer_ex` does,
+            // so what it moves past the clip's edges is not cut off
+            let merged = chain.split_last().and_then(|(e, rest)| crate::gpufx::mergeable_transform(e, &cx, lw, lh).map(|t| (t, rest)));
+            let (run, (tm, top)) = match merged {
+                Some((t, rest)) => (rest, t),
+                None => (&chain[..], (Affine::IDENTITY, 1.0)),
+            };
+            let ops: Option<Vec<FxOp>> = run.iter().map(|e| FxOp::eval(e, &cx, lw, lh).filter(FxOp::gpu_ok)).collect();
             if let Some(ops) = ops {
                 let m = Affine::scale(opts.scale as f64, opts.scale as f64)
                     .then_apply(&motion)
-                    .then_apply(&Affine::scale(1.0 / px_scale as f64, 1.0 / px_scale as f64));
+                    .then_apply(&Affine::scale(1.0 / px_scale as f64, 1.0 / px_scale as f64))
+                    .then_apply(&tm);
+                let opacity = op * extra_opacity * top;
+                if ops.is_empty() {
+                    // only the merged Transform: the frame is drawn directly (frame px → working px)
+                    let m = m.then_apply(&Affine::scale(1.0 / n as f64, 1.0 / n as f64));
+                    out.push(PlanLayer { input, ..PlanLayer::new(frame, m, opacity, bl) });
+                    return;
+                }
                 let fx = LayerFx { size: (lw as u32, lh as u32), decimation: n as u32, ops };
-                out.push(PlanLayer { frame, matrix: m, opacity: op * extra_opacity, blend: bl, fx: Some(Arc::new(fx)), input });
+                out.push(PlanLayer { frame, matrix: m, opacity, blend: bl, fx: Some(Arc::new(fx)), input });
                 return;
             }
         } else if plain {

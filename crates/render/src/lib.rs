@@ -507,7 +507,10 @@ pub(crate) fn item_layer_ex(
     };
     let px_scale = layer.w as f32 / src_size.0.max(1) as f32;
     // layer px → source px → sequence px → output px
-    let m = Affine::scale(opts.scale as f64, opts.scale as f64).then_apply(&motion).then_apply(&Affine::scale(1.0 / px_scale as f64, 1.0 / px_scale as f64));
+    let mut m =
+        Affine::scale(opts.scale as f64, opts.scale as f64).then_apply(&motion).then_apply(&Affine::scale(1.0 / px_scale as f64, 1.0 / px_scale as f64));
+    // Transform's Opacity when a Transform ending the stack is merged into the placement
+    let mut fx_opacity = 1.0;
     if opts.effects {
         let env = vfx::ItemEnv { project, seq, item, t, opts, sources, want, layer_size: (layer.w, layer.h), layer_to_output: m, tc };
         let cx = effects::FxCtx {
@@ -521,17 +524,32 @@ pub(crate) fn item_layer_ex(
             frame_rate: seq.settings.frame_rate.as_f64(),
             working: seq.settings.color.working,
         };
-        for e in item.effects.iter().filter(|e| e.def().is_some_and(|d| !d.intrinsic) && !filmcraft_project::graphic::is_layer(e)) {
+        let chain: Vec<_> = item.effects.iter().filter(|e| e.def().is_some_and(|d| !d.intrinsic) && !filmcraft_project::graphic::is_layer(e)).collect();
+        // A Transform ending the stack moves the picture within the layer's own frame, which would
+        // cut off what it moves past the edges before Motion places the layer; merged into the
+        // placement, the picture is resampled once, straight into the output, and keeps it all
+        // (sliding an image in from off-frame with Transform looks as it does with Motion).
+        let last = chain.iter().rposition(|e| e.enabled);
+        let merged = last.filter(|_| !item.has_opacity_masks()).and_then(|i| chain.get(i)).and_then(|e| gpufx::mergeable_transform(e, &cx, layer.w, layer.h));
+        let run: &[_] = match merged {
+            Some(_) => last.and_then(|i| chain.get(..i)).unwrap_or_default(),
+            None => &chain,
+        };
+        for e in run {
             if filmcraft_media::cancel::cancelled() {
                 return None;
             }
             mask::apply_effect(&mut layer, e, &cx);
         }
+        if let Some((tm, top)) = merged {
+            m = m.then_apply(&tm);
+            fx_opacity = top;
+        }
     }
     mask::apply_opacity_masks(&mut layer, item, mt, px_scale);
     let placed = if layer.w == w && layer.h == h && identity_placement(&m) { layer } else { layer.transformed(w, h, &m) };
     let (op, bl) = opacity_blend(item, mt);
-    Some(Layer::Full { image: placed, opacity: op, blend: bl, opaque: false })
+    Some(Layer::Full { image: placed, opacity: op * fx_opacity, blend: bl, opaque: false })
 }
 
 /// The layer of a plain media frame (see [`item_layer_ex`]): only the part with alpha when the frame
