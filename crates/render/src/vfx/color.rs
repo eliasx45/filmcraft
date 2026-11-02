@@ -154,21 +154,56 @@ pub fn logo_cutout(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
     });
 }
 
-/// Ultra Key: a colour-difference keyer working in Y′CbCr against the key colour's chroma, with
-/// Premiere's matte generation, cleanup, spill suppression and colour correction stages.
+/// Ultra Key's Transparency → matte gain: the raw matte is `min(1, distance · gain)`. Measured
+/// from Premiere renders of a hue/saturation/value chart (the gain scales every patch's alpha by
+/// the same factor): 0 keys nothing, 100 keys everything.
+const UK_GAIN: [(f32, f32); 11] =
+    [(10.0, 3.4), (20.0, 1.75), (28.0, 1.28), (36.0, 1.0), (45.0, 0.806), (55.0, 0.64), (62.0, 0.55), (72.0, 0.41), (80.0, 0.285), (90.0, 0.142), (100.0, 0.0)];
+
+fn uk_gain(t: f32) -> Option<f32> {
+    if t.is_nan() || t <= 0.0 {
+        return None;
+    }
+    if t < 10.0 {
+        return Some(34.0 / t);
+    }
+    let i = UK_GAIN.iter().position(|&(x, _)| x >= t).unwrap_or(UK_GAIN.len() - 1);
+    let (x1, y1) = UK_GAIN[i];
+    let (x0, y0) = UK_GAIN[i.saturating_sub(1)];
+    Some(if x1 > x0 { y0 + (y1 - y0) * (t - x0) / (x1 - x0) } else { y1 })
+}
+
+/// Chroma of a colour scaled to full brightness (max channel 1), so the matte ignores brightness
+/// the way Premiere's does; black has no chroma.
+fn uk_chroma(c: [f32; 3]) -> [f32; 2] {
+    let m = c[0].max(c[1]).max(c[2]);
+    if m.is_nan() || m <= 1e-4 {
+        return [0.0, 0.0];
+    }
+    let y = rgb_to_ycbcr(c[0] / m, c[1] / m, c[2] / m, Matrix::Bt709);
+    [y[1], y[2]]
+}
+
+/// Ultra Key: Premiere's matte generation, cleanup, spill suppression and colour correction.
+/// The matte is fitted to Premiere's own output: each pixel's distance from the key colour in
+/// brightness-normalised Y′CbCr (`p` along the key's hue, `q` across it, both in units of the
+/// key's chroma), times a Transparency gain; Highlight and Shadow make pixels brighter or darker
+/// than the key colour opaque; Pedestal lifts the matte by `c = p / (p + 100)`. Tolerance changes
+/// Premiere's matte by under 2 % (only at the key colour itself), so it is not modelled.
 pub fn ultra_key(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
     let kc = cv(e, "key_color", cx);
-    let k = rgb_to_ycbcr(kc[0], kc[1], kc[2], Matrix::Bt709);
-    let kmag2 = (k[1] * k[1] + k[2] * k[2]).max(1e-6);
+    let kch = uk_chroma([kc[0], kc[1], kc[2]]);
+    let kk = kch[0].hypot(kch[1]);
+    let kv = kc[0].max(kc[1]).max(kc[2]);
     let setting = chv(e, "setting");
     let preset = filmcraft_project::effect::ultra_key_setting(setting);
     let pf = |id: &str, fallback: f32| preset.and_then(|rows| rows.iter().find(|(k, _)| *k == id).map(|(_, v)| *v as f32)).unwrap_or(fallback);
-    let transparency = pf("transparency", fv(e, "transparency", cx)) / 100.0;
+    let gain = uk_gain(pf("transparency", fv(e, "transparency", cx))).filter(|_| kk > 0.02);
     let highlight = pf("highlight", fv(e, "highlight", cx)) / 100.0;
     let shadow = pf("shadow", fv(e, "shadow", cx)) / 100.0;
-    let tol = 0.08 + pf("tolerance", fv(e, "tolerance", cx)) / 100.0 * 0.5;
-    let pedestal = (pf("pedestal", fv(e, "pedestal", cx)) / 100.0 * 0.3).min(0.9);
-    let gain = 1.0 + 2.0 * transparency;
+    let ped = pf("pedestal", fv(e, "pedestal", cx));
+    let ped = if ped.is_finite() { ped.clamp(0.0, 100.0) } else { 0.0 };
+    let ped = ped / (ped + 100.0);
     let output = chv(e, "output");
     let dom = if kc[1] >= kc[0] && kc[1] >= kc[2] {
         1
@@ -185,15 +220,22 @@ pub fn ultra_key(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
             *a = 0.0;
             return;
         }
+        let Some(gain) = gain else { return };
         let v = enc(Image::unpremul([p[0], p[1], p[2], p[3]]));
-        let y = rgb_to_ycbcr(v[0], v[1], v[2], Matrix::Bt709);
-        let proj = (y[1] * k[1] + y[2] * k[2]) / kmag2;
-        let perp = ((y[1] - proj * k[1]).powi(2) + (y[2] - proj * k[2]).powi(2)).sqrt() / kmag2.sqrt();
-        let keyness = proj.clamp(0.0, 1.5) * (1.0 - smoothstep(0.0, tol, perp));
-        let mut m = (1.0 - keyness * gain).clamp(0.0, 1.0);
-        m += (y[0] - k[0]).max(0.0) * highlight * 2.0 * keyness.min(1.0);
-        m += (k[0] - y[0]).max(0.0) * shadow * 2.0 * keyness.min(1.0);
-        *a = ((m.clamp(0.0, 1.0) - pedestal) / (1.0 - pedestal)).clamp(0.0, 1.0);
+        let c = uk_chroma(v);
+        let along = (c[0] * kch[0] + c[1] * kch[1]) / (kk * kk);
+        let across = (c[1] * kch[0] - c[0] * kch[1]).abs() / (kk * kk);
+        let d = 1.0 - along;
+        let dist = (1.3762 * d * d + 1.7174 * across * across + 0.2773 * d + 0.3563 * across - 0.1102).max(0.0);
+        let mut m = (dist * gain).min(1.0);
+        // Highlight / Shadow act on brightness relative to the key colour's (max channel)
+        let r = v[0].max(v[1]).max(v[2]) / kv.max(1e-4);
+        if r > 1.0 {
+            m += highlight * 4.9 * (r - 1.0);
+        } else {
+            m += (1.0 - m) * (shadow * 2.0 * (1.0 - r * r)).clamp(0.0, 1.0);
+        }
+        *a = ((m.clamp(0.0, 1.0) - ped) / (1.0 - ped)).clamp(0.0, 1.0);
     });
     // cleanup
     let choke = pf("choke", fv(e, "choke", cx)) / 100.0;
@@ -214,7 +256,8 @@ pub fn ultra_key(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
         alpha.par_iter_mut().for_each(|a| *a = ((*a - mid) * g + mid).clamp(0.0, 1.0));
     }
     // spill suppression + colour correction on the foreground
-    let spill = pf("spill", fv(e, "spill", cx)) / 100.0;
+    // a grey or black key colour has no hue to suppress (Premiere leaves the colours alone)
+    let spill = if kk > 0.02 { pf("spill", fv(e, "spill", cx)) / 100.0 } else { 0.0 };
     let desat = pf("desaturate", fv(e, "desaturate", cx)) / 100.0;
     let range = pf("range", fv(e, "range", cx)) / 100.0;
     let sluma = pf("spill_luma", fv(e, "spill_luma", cx)) / 100.0;

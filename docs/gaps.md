@@ -293,7 +293,9 @@ platforms** G4, G9, G17; **performance** G16; **ecosystem** G11; **measurement**
 - **Have:** Optical Flow time interpolation synthesises motion-compensated in-between frames (dense
   coarse-to-fine Lucas–Kanade, CPU; #780); Morph Cut morphs the subject along that optical flow
   instead of cross-dissolving (CPU; #805); Transform shutter angle motion blur (#415); Ultra Key
-  Setting applied as a parameter preset (#458); rectangle and polygon masks round their corners
+  Setting applied as a parameter preset (#458); Ultra Key's matte fitted to Premiere's own renders (a
+  hue/saturation/value chart and real green-screen footage: green keys within ~1–2 % mean alpha, blue and red
+  keys looser; Choke, Soften and spill suppression not yet measured); rectangle and polygon masks round their corners
   with circular fillets (`masks.add` `cornerRadius`, `masks.roundCorners`, every path keyframe;
   #813), from an on-monitor corner-roundness handle with a live preview (one undo step per drag;
   #844); Shift snaps pen mask segments and dragged-out Bézier handles to 45° steps (#853), and
