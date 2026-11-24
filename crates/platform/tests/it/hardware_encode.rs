@@ -257,6 +257,7 @@ fn rate_conversion_and_cancel_then_export_again() {
         let s = ExportSettings { path: path.clone(), frame_rate: Some(rate), ..probe.clone() };
         let report = export(&p, seq, &s, &m, &Progress::default()).expect("export");
         assert_eq!(report.frames as usize, want, "{rate:?}");
+        assert_hardware_ran(&report.warnings, &format!("{rate:?}"));
         let (samples, pictures, _) = inspect(&path);
         assert_eq!((samples, pictures), (want, want), "{rate:?}");
     }
@@ -284,11 +285,17 @@ fn rate_conversion_and_cancel_then_export_again() {
     let s = ExportSettings { path: path.clone(), ..probe };
     let report = export(&p, seq, &s, &m, &Progress::default()).expect("export after a cancel");
     assert_eq!(report.frames, frames as u64);
+    assert_hardware_ran(&report.warnings, "the export after a cancel");
     let (samples, pictures, _) = inspect(&path);
     assert_eq!((samples, pictures), (frames as usize, frames as usize));
     let after = hw_encode_stats();
     assert!(after.sessions >= before.sessions + 2, "both exports opened a hardware session");
-    assert_eq!(after.declined, before.declined, "nothing was declined to the software encoder");
+}
+
+/// Nothing was declined to the software encoder, read from the export's own report. The process-wide
+/// `declined` counter cannot tell this: other tests decline on purpose while this one runs.
+fn assert_hardware_ran(warnings: &[String], what: &str) {
+    assert!(!warnings.iter().any(|w| w.contains("software")), "{what}: the software encoder ran: {warnings:?}");
 }
 
 #[test]
