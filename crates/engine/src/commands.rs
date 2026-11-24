@@ -5266,7 +5266,7 @@ pub fn preview_transition(s: &Session, p: &Value, kind: TrackKind) -> Result<(Tr
         match align {
             edit::transitions::Alignment::Start => (cut, TransitionAlign::StartAtCut),
             edit::transitions::Alignment::End => (cut - dur, TransitionAlign::EndAtCut),
-            _ => (cut - dur.mul_ratio(1, 2), TransitionAlign::CenterAtCut),
+            _ => (edit::transitions::centred_start(cut, dur, rate.frame_duration(), |t| rate.snap(t)), TransitionAlign::CenterAtCut),
         }
     } else if to.is_some() {
         (cut, TransitionAlign::StartAtCut)

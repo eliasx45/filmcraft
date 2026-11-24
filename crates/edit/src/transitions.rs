@@ -87,6 +87,17 @@ pub fn alignment(tr: &Transition, cut: Tick, frame: Tick) -> Alignment {
     }
 }
 
+/// Where a transition of `duration` centred on `cut` starts. A whole number of frames is split
+/// with the odd frame after the cut, as Premiere places them (3 frames: 1 before, 2 after); any
+/// other duration starts at `snap` of its exact centre.
+pub fn centred_start(cut: Tick, duration: Tick, frame: Tick, snap: impl Fn(Tick) -> Tick) -> Tick {
+    if frame.0 > 0 && duration.0 > 0 && duration.0 % frame.0 == 0 {
+        Tick(cut.0.saturating_sub((duration.0 / frame.0 / 2).saturating_mul(frame.0)))
+    } else {
+        snap(cut - duration.mul_ratio(1, 2))
+    }
+}
+
 fn find(seq: &Sequence, id: TransitionId) -> Option<(&Track, &Transition)> {
     seq.all_tracks().find_map(|t| t.transitions.iter().find(|x| x.id == id).map(|x| (t, x)))
 }
@@ -104,7 +115,7 @@ pub fn start_for(seq: &Sequence, id: TransitionId, duration: Tick, align: Alignm
     Some(match align {
         Alignment::Start => cut,
         Alignment::End => cut - duration,
-        Alignment::Center => snap(cut - duration.mul_ratio(1, 2)),
+        Alignment::Center => centred_start(cut, duration, frame, snap),
         // Custom Start: the ends move equally, around where it is now
         Alignment::Custom => snap(tr.start + tr.duration.mul_ratio(1, 2) - duration.mul_ratio(1, 2)),
     })
@@ -307,6 +318,10 @@ mod tests {
         // Start at Cut: only the end moves; End at Cut: only the beginning
         assert_eq!(start_for(&q, TransitionId(1), f(36), Alignment::Start, f(1), snap), Some(f(48)));
         assert_eq!(start_for(&q, TransitionId(1), f(36), Alignment::End, f(1), snap), Some(f(12)));
+        // an odd number of frames puts the odd frame after the cut (3 frames: 1 before, 2 after)
+        assert_eq!(start_for(&q, TransitionId(1), f(3), Alignment::Center, f(1), snap), Some(f(47)));
+        assert_eq!(centred_start(f(48), f(3), f(1), snap), f(47));
+        assert_eq!(centred_start(f(48), f(4), f(1), snap), f(46));
         // a one-sided transition keeps its edge whatever is asked
         assert_eq!(start_for(&q, TransitionId(2), f(20), Alignment::Center, f(1), snap), Some(f(0)));
         assert_eq!(start_for(&q, TransitionId(3), f(20), Alignment::Center, f(1), snap), Some(f(124)));
