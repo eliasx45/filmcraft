@@ -341,6 +341,9 @@ pub struct MonitorView {
     /// Snap in Program Monitor: graphic drags snap to guides, the frame edges and centre.
     pub snap: bool,
     pub guides: Vec<Guide>,
+    /// Program monitor ▸ Direct Manipulation (fork, Premiere's ⌘T): the selected clip's transform
+    /// handles (Motion, Transform, Corner Pin) on the picture. Off, the picture shows none.
+    pub direct_manipulation: bool,
 }
 
 impl Default for MonitorView {
@@ -366,6 +369,7 @@ impl Default for MonitorView {
             lock_guides: false,
             snap: true,
             guides: Vec::new(),
+            direct_manipulation: true,
         }
     }
 }

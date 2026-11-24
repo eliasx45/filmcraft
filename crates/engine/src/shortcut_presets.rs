@@ -753,6 +753,8 @@ pub const ELIAS: &[Entry] = &[
     ("sequence.setWorkAreaOut", "Physical+Alt+]", "Timeline"),
     // Effect Controls ▸ Show Only Keyframed Properties (⇧F9)
     ("effectControls.filterKeyframed", "Shift+F9", ""),
+    // Program monitor: Direct Manipulation on/off (⌘T)
+    ("view.directManipulation", "Cmd+T", ""),
     // Window ▸ Workspaces: Workspace 1–9 (⌥⇧& ⌥⇧é ⌥⇧" ⌥⇧' ⌥⇧( ⌥⇧§ ⌥⇧è ⌥⇧! ⌥⇧ç)
     ("window.workspace.slot1", "Physical+Alt+Shift+1", ""),
     ("window.workspace.slot2", "Physical+Alt+Shift+2", ""),

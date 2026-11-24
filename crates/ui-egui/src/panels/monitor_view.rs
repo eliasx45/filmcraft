@@ -171,6 +171,11 @@ pub fn route(app: &mut FilmcraftApp, id: &str, params: &Value) -> Option<Result<
             v.snap = toggled(v.snap, params);
             Ok(json!({"snap": v.snap}))
         }
+        "directManipulation" => {
+            let v = &mut app.ui.program;
+            v.direct_manipulation = toggled(v.direct_manipulation, params);
+            Ok(json!({"directManipulation": v.direct_manipulation}))
+        }
         "clearGuides" => {
             let v = view_mut(app, w);
             let n = v.guides.len();
@@ -315,6 +320,7 @@ pub fn checked(app: &FilmcraftApp, id: &str) -> Option<bool> {
         "showGuides" => Some(v.show_guides),
         "lockGuides" => Some(v.lock_guides),
         "snapInProgramMonitor" => Some(app.ui.program.snap),
+        "directManipulation" => Some(app.ui.program.direct_manipulation),
         _ => None,
     }
 }
@@ -819,6 +825,7 @@ pub fn wrench_items(app: &mut FilmcraftApp, ui: &mut egui::Ui, w: Which) {
     }
     if w == Which::Program {
         pick(ui, &mut out, "snapInProgramMonitor", tl!("Snap in Program Monitor"), v.snap);
+        pick(ui, &mut out, "directManipulation", tl!("Direct Manipulation"), v.direct_manipulation);
     }
     pick(ui, &mut out, "transparencyGrid", tl!("Transparency Grid"), v.transparency_grid);
     ui.separator();
