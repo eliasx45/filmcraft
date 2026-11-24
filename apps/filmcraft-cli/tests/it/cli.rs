@@ -24,7 +24,61 @@ fn help_and_usage_errors() {
     assert_eq!(cli(&["exec", "file.newBin", "notkv"]).status.code(), Some(2));
     // Invalid --bridge is a usage error (exit 2) for both exec and mcp (#921).
     assert_eq!(cli(&["--bridge", "0.0.0.0:9876", "exec", "inspect.project"]).status.code(), Some(2));
-    assert_eq!(cli(&["mcp", "--bridge", "0.0.0.0:9876"]).status.code(), Some(2));
+    let tmp = std::env::temp_dir();
+    let tmp = tmp.to_str().unwrap();
+    assert_eq!(cli(&["mcp", "--bridge", "0.0.0.0:9876", "--automation-read-root", tmp, "--automation-write-root", tmp]).status.code(), Some(2));
+}
+
+/// An agent entry point does not start without the folders its file access is confined to
+/// (AGENTS.md rule 18), and refuses files outside them once it runs.
+#[test]
+fn mcp_needs_automation_roots_and_keeps_to_them() {
+    let dir = private_dir("fc-cli-roots");
+    let (media, out, other) = (dir.join("media"), dir.join("out"), dir.join("other"));
+    for d in [&media, &out, &other] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
+    for args in [vec!["mcp"], vec!["mcp", "--automation-read-root", &s(&media)], vec!["mcp", "--automation-write-root", &s(&out)]] {
+        let o = cli(&args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}");
+        assert!(String::from_utf8_lossy(&o.stderr).contains("--automation-read-root DIR and --automation-write-root DIR"), "{args:?}");
+    }
+    let o = cli(&["mcp", "--automation-read-root", &s(&dir.join("missing")), "--automation-write-root", &s(&out)]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("missing"));
+    // a running server: an export inside the write root works, a save outside it is refused
+    let mut child = crate::filmcraft_command()
+        .args(["mcp", "--demo", "--automation-read-root", &s(&media), "--automation-write-root", &s(&out)])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let call = |id: u64, cmd: &str, params: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "command_run", "arguments": {"id": cmd, "params": params}}});
+    let lines = [
+        json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        call(1, "file.saveAs", json!({"path": s(&other.join("p.fcproj"))})),
+        call(2, "file.saveAs", json!({"path": s(&out.join("p.fcproj"))})),
+        call(3, "file.import", json!({"paths": [s(&other.join("a.wav"))]})),
+    ];
+    for l in &lines {
+        writeln!(stdin, "{l}").unwrap();
+    }
+    drop(stdin);
+    let out_text = child.wait_with_output().unwrap().stdout;
+    let replies: Vec<Value> = String::from_utf8_lossy(&out_text).lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let reply = |id: u64| replies.iter().find(|r| r["id"] == id).cloned().unwrap_or_else(|| panic!("no reply {id}: {replies:?}"));
+    let text = |id: u64| reply(id)["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();
+    assert_eq!(reply(1)["result"]["isError"], true, "{}", reply(1));
+    assert!(text(1).contains("cannot write") && text(1).contains("write roots"), "{}", text(1));
+    assert!(!other.join("p.fcproj").exists());
+    assert_eq!(reply(2)["result"]["isError"], false, "{}", reply(2));
+    assert!(out.join("p.fcproj").exists());
+    assert!(text(3).contains("cannot read"), "{}", text(3));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

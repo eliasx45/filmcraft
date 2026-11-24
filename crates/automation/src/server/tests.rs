@@ -548,3 +548,31 @@ async fn failed_output_stops_the_reader() {
     let ended = tokio::time::timeout(std::time::Duration::from_secs(30), server).await;
     assert!(ended.is_ok(), "the server kept reading after its output failed");
 }
+
+/// A confined server checks every command before it runs, its own lookups included: Save with no
+/// path writes the project's file, which must be inside a write root too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_confined_server_refuses_files_outside_its_roots() {
+    let base = std::env::temp_dir().join(format!("fc-mcp-confined-{}", std::process::id()));
+    let (read, write, other) = (base.join("read"), base.join("write"), base.join("other"));
+    for d in [&read, &write, &other] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let roots = crate::confine::Confinement::new(std::slice::from_ref(&read), std::slice::from_ref(&write)).unwrap();
+    let m = FilmcraftMcp::headless(demo()).confined(roots);
+    let p = |d: &std::path::Path, f: &str| d.join(f).to_string_lossy().into_owned();
+    // the demo project has no file yet: Save would have to pick one
+    let e = m.run("file.save", json!({})).await.unwrap_err().to_string();
+    assert!(e.contains("no file yet"), "{e}");
+    assert!(m.run("file.saveAs", json!({"path": p(&other, "x.fcproj")})).await.is_err());
+    assert!(!other.join("x.fcproj").exists(), "nothing was written outside the roots");
+    m.run("file.saveAs", json!({"path": p(&write, "x.fcproj")})).await.unwrap();
+    m.run("file.save", json!({})).await.unwrap();
+    assert!(m.run("file.import", json!({"paths": [p(&other, "a.wav")]})).await.unwrap_err().to_string().contains("cannot read"));
+    // the same checks reach an engine command sent through ui_control
+    let r = m.ui("engine.execute", json!({"command": "file.saveAs", "params": {"path": p(&other, "y.fcproj")}})).await.unwrap();
+    assert_eq!(r.is_error, Some(true));
+    assert!(serde_json::to_string(&r.content).unwrap().contains("cannot write"));
+    assert!(!other.join("y.fcproj").exists());
+    let _ = std::fs::remove_dir_all(&base);
+}

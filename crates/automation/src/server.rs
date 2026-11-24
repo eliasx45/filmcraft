@@ -35,6 +35,9 @@ fn join_error(e: tokio::task::JoinError) -> AutomationError {
 #[derive(Clone)]
 pub struct FilmcraftMcp {
     backend: Arc<Backend>,
+    /// The folders the agent may read and write (`--automation-read-root` /
+    /// `--automation-write-root`); every command is checked against them before it runs.
+    confine: Option<Arc<crate::confine::Confinement>>,
     /// Bridge `render_frame` moves the app's one playhead and screenshots the one Program monitor, so
     /// calls (which MCP clients may send in parallel) take turns instead of seeing each other's frame.
     render_lock: Arc<tokio::sync::Mutex<()>>,
@@ -215,6 +218,9 @@ pub struct ControlParams {
     pub params: Option<Value>,
 }
 
+/// Control-channel methods that run an engine command (`{command, params}`).
+const ENGINE_METHODS: &[&str] = &["engine.execute", "ui.menu.invoke"];
+
 fn ok_json(v: &Value) -> CallToolResult {
     CallToolResult::success(vec![Content::text(serde_json::to_string_pretty(v).unwrap_or_default())])
 }
@@ -233,10 +239,27 @@ fn wrap(r: Result<Value, AutomationError>) -> Result<CallToolResult, McpError> {
 
 impl FilmcraftMcp {
     pub fn headless(session: Session) -> Self {
-        Self { backend: Arc::new(Backend::Headless(Arc::new(Mutex::new(session)))), render_lock: Arc::default(), tool_router: Self::tool_router() }
+        Self {
+            backend: Arc::new(Backend::Headless(Arc::new(Mutex::new(session)))),
+            confine: None,
+            render_lock: Arc::default(),
+            tool_router: Self::tool_router(),
+        }
     }
     pub fn bridge(addr: &str) -> Result<Self, AutomationError> {
-        Ok(Self { backend: Arc::new(Backend::Bridge(Arc::new(BridgeClient::new(addr)?))), render_lock: Arc::default(), tool_router: Self::tool_router() })
+        Ok(Self {
+            backend: Arc::new(Backend::Bridge(Arc::new(BridgeClient::new(addr)?))),
+            confine: None,
+            render_lock: Arc::default(),
+            tool_router: Self::tool_router(),
+        })
+    }
+
+    /// Confine the agent's file access to `roots` (AGENTS.md rule 18; `filmcraft-cli mcp` always
+    /// does): see [`crate::confine`].
+    pub fn confined(mut self, roots: crate::confine::Confinement) -> Self {
+        self.confine = Some(Arc::new(roots));
+        self
     }
 
     pub async fn serve_stdio(self) -> Result<(), AutomationError> {
@@ -264,10 +287,30 @@ impl FilmcraftMcp {
         r.map(|_| ())
     }
 
-    /// Run an engine command on whichever backend.
+    /// Run an engine command on whichever backend, inside the automation roots when confined.
     pub async fn run(&self, id: &str, mut params: Value) -> Result<Value, AutomationError> {
         // file paths are the agent's: relative ones are resolved here, not stored as given
         crate::paths::absolute_file_params(id, &mut params);
+        if let Some(c) = self.confine.clone() {
+            let lookup = c.check_command(id, &params).map_err(AutomationError::BadRequest)?;
+            self.check_lookup(&c, lookup).await?;
+        }
+        self.execute(id, params).await
+    }
+
+    /// Look up where an implicitly writing command would write, and check it.
+    async fn check_lookup(&self, c: &crate::confine::Confinement, lookup: Option<crate::confine::Lookup>) -> Result<(), AutomationError> {
+        let Some(lookup) = lookup else { return Ok(()) };
+        let query = match lookup {
+            crate::confine::Lookup::ProjectFile => "project.inspect",
+            crate::confine::Lookup::QueueOutputs => "export.queue.list",
+        };
+        let found = self.execute(query, json!({})).await?;
+        c.check_lookup(lookup, &found).map_err(AutomationError::BadRequest)
+    }
+
+    /// Run an engine command on whichever backend, unchecked: the server's own queries.
+    async fn execute(&self, id: &str, params: Value) -> Result<Value, AutomationError> {
         match &*self.backend {
             Backend::Headless(s) => {
                 let s = s.clone();
@@ -311,11 +354,26 @@ impl FilmcraftMcp {
         }
     }
 
-    async fn ui(&self, method: &str, params: Value) -> Result<CallToolResult, McpError> {
+    async fn ui(&self, method: &str, mut params: Value) -> Result<CallToolResult, McpError> {
+        if let Some(c) = self.confine.clone() {
+            if ENGINE_METHODS.contains(&method)
+                && let Some(id) = params.get("command").and_then(Value::as_str).map(str::to_string)
+                && let Some(inner) = params.get_mut("params")
+            {
+                crate::paths::absolute_file_params(&id, inner);
+            }
+            let checked = match c.check_control(method, &params) {
+                Ok(lookup) => self.check_lookup(&c, lookup).await,
+                Err(m) => Err(AutomationError::BadRequest(m)),
+            };
+            if let Err(e) = checked {
+                return Ok(fail(e));
+            }
+        }
         match self.bridge_client() {
             Some(b) => wrap(b.call(method, params).await),
             None => Ok(fail(
-                "this tool drives the live app: run `filmcraft-cli mcp --bridge 127.0.0.1:<port>` with the app started as `filmcraft --control <port>`",
+                "this tool drives the live app: run `filmcraft-cli mcp --bridge 127.0.0.1:<port> --automation-read-root DIR --automation-write-root DIR` with the app started as `filmcraft --control <port>`",
             )),
         }
     }
@@ -638,7 +696,10 @@ impl ServerHandler for FilmcraftMcp {
     fn get_info(&self) -> rmcp::model::ServerConfig {
         rmcp::model::ServerConfig::new(rmcp::model::ServerCapabilities::builder().enable_tools().enable_resources().build())
             .with_server_info(rmcp::model::Implementation::new("filmcraft", env!("CARGO_PKG_VERSION")))
-            .with_instructions(INSTRUCTIONS.to_string())
+            .with_instructions(match &self.confine {
+                Some(c) => format!("{INSTRUCTIONS} File access is confined: {}. Give absolute paths inside these folders.", c.describe()),
+                None => INSTRUCTIONS.to_string(),
+            })
     }
 
     /// Strict arguments and long exports in front of the tool router.

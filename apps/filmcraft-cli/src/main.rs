@@ -101,7 +101,11 @@ SUBCOMMANDS
                                 media info as JSON, with MXF / Ogg / BWF details; with
                                 --image-sequence <media> is the first numbered still of a sequence
   bench-decode <media> [--frames N]
-  mcp                           MCP server on stdio (headless, or --bridge to the live app)
+  mcp --automation-read-root DIR --automation-write-root DIR
+                                MCP server on stdio (headless, or --bridge to the live app). The
+                                agent reads files only under a read or write root and writes only
+                                under a write root (each repeatable, folders that exist); both are
+                                required. Commands that would read or write elsewhere are refused
   help                          this text
   --version                     print the version
 
@@ -584,16 +588,28 @@ async fn cli_render(a: &Args) {
 }
 
 async fn cli_mcp(a: &Args) {
-    if let Some(opt) = a.unknown_opt(&["--bridge", "--project", "--demo", "--data-dir"]) {
+    if let Some(opt) = a.unknown_opt(&["--bridge", "--project", "--demo", "--data-dir", "--automation-read-root", "--automation-write-root"]) {
         usage(format!("unknown mcp option `{opt}`"));
     }
+    // An agent entry point confines its file access (AGENTS.md rule 18): it does not start without
+    // the folders the agent may read and write.
+    let (read, write) = (a.opts_all("--automation-read-root"), a.opts_all("--automation-write-root"));
+    if read.is_empty() || write.is_empty() {
+        usage(
+            "mcp needs --automation-read-root DIR and --automation-write-root DIR (each repeatable): the folders the agent may read files \
+             from and write files to; everything else is refused",
+        );
+    }
+    let roots = |v: Vec<&str>| v.into_iter().map(|p| std::path::PathBuf::from(absolute(p))).collect::<Vec<_>>();
+    let confinement = filmcraft_automation::confine::Confinement::new(&roots(read), &roots(write)).unwrap_or_else(|e| usage(format!("mcp: {e}")));
     let server = match a.opt("--bridge") {
         Some(addr) => filmcraft_automation::FilmcraftMcp::bridge(addr).unwrap_or_else(|e| usage(e)),
         None => match Backend::open(a) {
             Backend::Local(s) => filmcraft_automation::FilmcraftMcp::headless(*s),
             Backend::Bridge(_) => usage("mcp: use --bridge ADDR to drive a running app"),
         },
-    };
+    }
+    .confined(confinement);
     if let Err(e) = server.serve_stdio().await {
         fail(format!("mcp: {e}"));
     }

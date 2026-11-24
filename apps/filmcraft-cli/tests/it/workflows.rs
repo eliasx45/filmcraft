@@ -98,10 +98,15 @@ struct Mcp {
 
 impl Mcp {
     /// Start the headless server (an empty project) and initialise the session. `data_dir` keeps
-    /// user presets away from the real data directory.
+    /// user presets away from the real data directory. The agent may read the workspace's
+    /// `target/` (the generated fixtures) and write the folder `data_dir` is in.
     fn start(data_dir: &str) -> Self {
+        let read = filmcraft_testkit::workspace_root().join("target");
+        let write = Path::new(data_dir).parent().map(Path::to_path_buf).unwrap_or_else(|| read.clone());
+        std::fs::create_dir_all(&write).unwrap();
         let mut child = crate::filmcraft_command()
             .args(["--data-dir", data_dir, "mcp"])
+            .args(["--automation-read-root", read.to_str().unwrap(), "--automation-write-root", write.to_str().unwrap()])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

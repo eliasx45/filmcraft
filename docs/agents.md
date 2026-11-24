@@ -14,9 +14,25 @@ FilmCraft from an agent. Part 2 covers developing FilmCraft as an agent.
 | Headless | `filmcraft-cli mcp --demo` or `--project p.fcproj` (neither = empty project) | an in-process engine session, no window |
 | Bridge | `filmcraft-cli mcp --bridge 127.0.0.1:9876` | the running desktop app started with `filmcraft --control 9876` |
 
-Headless mode also takes `--data-dir DIR` (user presets). Any other option is rejected (exit 2):
-there are no folder-confinement flags such as `--automation-read-root`, so the server can read
-and write wherever the user can.
+Both modes need **`--automation-read-root DIR`** and **`--automation-write-root DIR`** (each
+repeatable; the folders must exist) and refuse to start without them (exit 2), as AGENTS.md rule 18
+asks. The agent may read files only under a read root or a write root, and write files only under a
+write root. Every command it sends (`command_run`, each `command_batch` step, `media_import`, an
+`engine.execute` through `ui_control`) is checked before it runs, after relative paths were resolved:
+
+- the file parameters of the commands that read or write files must be inside the roots (symbolic
+  links resolved, no `..`), and so must any other absolute path in the parameters;
+- Save without `path` and starting the Export Queue are checked against where they would write;
+- exports, proxies, extracted audio and generated speech need their output path (`path`, `dir`,
+  `destination`) while confined, instead of writing to a default place;
+- `link.configure`, `file.reveal`, preview renders (`sequence.render*`) and deleting files
+  (`media.makeOffline {deleteFiles}`) are refused.
+
+A refused command is an error that names the path and the roots. Media that a project or
+interchange file opened inside the roots refers to is read where that file says, and FilmCraft's own
+data folder (`--data-dir`: presets, caches, recovery) is the app's. In bridge mode the input tools
+(`ui_click`, `ui_key`, `ui_type`, `ui_drag`) act as a user in the app's own dialogs and are not
+checked. Headless mode also takes `--data-dir DIR`. Any other option is rejected (exit 2).
 
 **Claude Code.** The repository's `.mcp.json` registers both servers (`filmcraft` = bridge,
 `filmcraft-headless` = demo). Both point at `target/release/filmcraft-cli`, so build it first:
@@ -31,12 +47,15 @@ claude                                           # approve the project MCP serve
 To register the server by hand, or for another MCP client, use the absolute binary path:
 
 ```sh
-claude mcp add filmcraft-headless -- /abs/path/filmcraft/target/release/filmcraft-cli mcp --demo
+claude mcp add filmcraft-headless -- /abs/path/filmcraft/target/release/filmcraft-cli mcp --demo \
+  --automation-read-root /abs/path/media --automation-write-root /abs/path/edit
 ```
 
 ```json
-{ "mcpServers": { "filmcraft": { "command": "/abs/path/filmcraft-cli", "args": ["mcp", "--bridge", "127.0.0.1:9876"] } } }
+{ "mcpServers": { "filmcraft": { "command": "/abs/path/filmcraft-cli", "args": ["mcp", "--bridge", "127.0.0.1:9876", "--automation-read-root", "/abs/path/media", "--automation-write-root", "/abs/path/edit"] } } }
 ```
+
+The repository's `.mcp.json` lets the agent read the checkout and write under `target/`.
 
 ### Effect parameter replies
 
@@ -87,9 +106,9 @@ The release packages ship `filmcraft-cli` alongside the desktop app, so no build
 
 ```sh
 # Windows (PowerShell), default install folder
-claude mcp add filmcraft -- "$env:LOCALAPPDATA\Programs\ArtCraft\FilmCraft\filmcraft-cli.exe" mcp
+claude mcp add filmcraft -- "$env:LOCALAPPDATA\Programs\ArtCraft\FilmCraft\filmcraft-cli.exe" mcp --automation-read-root C:\Media --automation-write-root C:\Edit
 # Linux, or macOS with the CLI unzipped onto PATH
-claude mcp add filmcraft -- filmcraft-cli mcp
+claude mcp add filmcraft -- filmcraft-cli mcp --automation-read-root ~/Media --automation-write-root ~/Edit
 ```
 
 ### Tools
