@@ -740,4 +740,15 @@ pub const ELIAS: &[Entry] = &[
     ("textPanel.nextWord", "Right", "Text"),
     ("textPanel.selectNextLine", "Shift+Up", "Text"),
     ("captions.split", "Cmd+M", "Text"),
+    // Added after the upstream sync (docs/fork/elias-shortcuts.md): his Premiere keys whose
+    // commands FilmCraft has now.
+    // Audio Track Mixer menu: Meter Input(s) Only, Show/Hide Tracks…
+    ("mixer.meterInputOnly", "Ctrl+Shift+I", "Audio Track Mixer"),
+    ("mixer.showHideTracks", "Cmd+Alt+T", "Audio Track Mixer"),
+    // Timeline: Paste / Paste Insert to the same track (FilmCraft's Paste keeps the source track)
+    ("edit.paste", "Cmd+V", "Timeline"),
+    ("edit.pasteInsert", "Cmd+Shift+V", "Timeline"),
+    // Timeline: Set Work Area Bar In / Out (⌥^ / ⌥$)
+    ("sequence.setWorkAreaIn", "Physical+Alt+[", "Timeline"),
+    ("sequence.setWorkAreaOut", "Physical+Alt+]", "Timeline"),
 ];
