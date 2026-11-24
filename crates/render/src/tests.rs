@@ -340,6 +340,61 @@ fn audio_fx_limiter_holds_ceiling() {
     assert!(peak <= ceiling * 1.01 && peak > ceiling * 0.7, "peak {peak} vs ceiling {ceiling}");
 }
 
+/// The per-sample gain (dB) a Volume keyframe set puts on the tone: the keyed mix over the
+/// unkeyed one, on the samples where the tone is far from a zero crossing.
+fn volume_gain_db(keys: &[(i64, f64, filmcraft_project::Interpolation)], start: i64, n: usize) -> Vec<Option<f64>> {
+    let (plain, seq, map) = tone_with(&[]);
+    let mut keyed = plain.clone();
+    let level = keyed.sequence_mut(seq).unwrap().audio_tracks[0].items[0].effect_mut("volume").unwrap().params.get_mut("level").unwrap();
+    for &(sample, db, interp) in keys {
+        // the clip starts at 0 with source_in 0: media time = timeline time
+        let t = Tick::from_units(sample, 48_000);
+        level.put_keyframe(t, ParamValue::Float(db));
+        if let Some(k) = level.keyframes.iter_mut().find(|k| k.time == t) {
+            k.interp = interp;
+        }
+    }
+    let (a, b) = (mix(&keyed, seq, &map, start, n), mix(&plain, seq, &map, start, n));
+    a.iter().zip(&b).map(|(y, x)| (x.abs() > 0.05).then(|| 20.0 * (*y as f64 / *x as f64).log10())).collect()
+}
+
+#[test]
+fn volume_keyframe_ramps_are_sample_accurate() {
+    use filmcraft_project::Interpolation::{Hold, Linear};
+    // 23.976 fps: frame 2 starts on sample 4004 and frame 3 on 6006, off the 64-sample grid. A
+    // one-frame ride down by 12 dB must start and end on those samples and be a straight line in
+    // dB, not a staircase that starts up to 63 samples late (rides and ducking).
+    let start = 3_000;
+    let g = volume_gain_db(&[(4_004, 0.0, Linear), (6_006, -12.0, Linear)], start, 4_000);
+    let mut worst = 0.0f64;
+    for (i, v) in g.iter().enumerate() {
+        let s = start + i as i64;
+        let expect = -12.0 * ((s - 4_004) as f64 / 2_002.0).clamp(0.0, 1.0);
+        if let Some(v) = v {
+            worst = worst.max((v - expect).abs());
+        }
+    }
+    assert!(worst < 0.01, "the ramp is up to {worst} dB off the keyframe line");
+    // a Hold keyframe steps on its own sample, wherever it sits on the grid
+    let g = volume_gain_db(&[(4_004, 0.0, Hold), (5_000, -20.0, Hold)], start, 4_000);
+    for (i, v) in g.iter().enumerate() {
+        let s = start + i as i64;
+        if let Some(v) = v {
+            let expect = if s < 5_000 { 0.0 } else { -20.0 };
+            assert!((v - expect).abs() < 0.01, "sample {s}: {v} dB, expected {expect}");
+        }
+    }
+    // cutting the request elsewhere changes nothing
+    let (mut keyed, seq, map) = tone_with(&[]);
+    let level = keyed.sequence_mut(seq).unwrap().audio_tracks[0].items[0].effect_mut("volume").unwrap().params.get_mut("level").unwrap();
+    level.put_keyframe(Tick::from_units(4_004, 48_000), ParamValue::Float(0.0));
+    level.put_keyframe(Tick::from_units(6_006, 48_000), ParamValue::Float(-12.0));
+    let whole = mix(&keyed, seq, &map, 3_000, 4_000);
+    let mut parts = mix(&keyed, seq, &map, 3_000, 1_037);
+    parts.extend(mix(&keyed, seq, &map, 4_037, 2_963));
+    assert_eq!(whole, parts);
+}
+
 #[test]
 fn audio_fx_chain_is_continuous_and_random_access_matches() {
     let (p, seq, map) = tone_with(&[("delay", &[("delay", 0.05), ("feedback", 50.0), ("mix", 50.0)])]);
