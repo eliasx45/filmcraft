@@ -96,7 +96,16 @@ mod hex_u64 {
 
 impl MediaClip {
     pub fn frame_rate(&self) -> FrameRate {
-        self.interpret.frame_rate.unwrap_or_else(|| self.info.frame_rate())
+        self.conform_rate().unwrap_or_else(|| self.info.frame_rate())
+    }
+    /// Modify ▸ Interpret Footage ▸ Assume this frame rate: the rate this item plays at instead of
+    /// its file's, when it has one that applies (a movie or image sequence with a picture, a
+    /// different, sane rate; see [`filmcraft_media::conform`]).
+    pub fn conform_rate(&self) -> Option<FrameRate> {
+        let assumed = self.interpret.frame_rate?;
+        let file = self.info.video.as_ref()?.frame_rate;
+        (filmcraft_media::conform::can_conform(&self.info, assumed) && FrameRate::new(assumed.num, assumed.den) != FrameRate::new(file.num, file.den))
+            .then_some(assumed)
     }
     /// Pixel aspect ratio of the picture, in lowest terms: Modify ▸ Interpret Footage's override,
     /// else the file's. A ratio that makes no sense ([`checked_par`]) is ignored: an override in
@@ -104,8 +113,12 @@ impl MediaClip {
     pub fn pixel_aspect(&self) -> (u32, u32) {
         self.interpret.par.and_then(checked_par).or_else(|| self.info.video.as_ref().and_then(|v| checked_par(v.par))).unwrap_or((1, 1))
     }
+    /// The media's duration, at the rate Interpret Footage assumes when it does.
     pub fn duration(&self) -> Tick {
-        self.info.duration
+        match self.conform_rate() {
+            Some(assumed) => filmcraft_media::conform::conformed_duration(self.info.duration, self.info.frame_rate(), assumed),
+            None => self.info.duration,
+        }
     }
 }
 
