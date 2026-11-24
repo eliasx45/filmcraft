@@ -18,6 +18,7 @@ pub mod color;
 pub mod commands;
 pub mod demo;
 pub mod doc_path;
+mod effects_inspect;
 pub mod essential_sound;
 pub mod export_tools;
 pub mod graphic_templates;
@@ -1461,6 +1462,8 @@ mod clip_mismatch_tests;
 mod clip_ops_tests;
 #[cfg(test)]
 mod color_tests;
+#[cfg(test)]
+mod effects_inspect_tests;
 #[cfg(test)]
 mod essential_sound_tests;
 #[cfg(test)]

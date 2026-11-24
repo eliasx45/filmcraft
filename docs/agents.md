@@ -54,6 +54,15 @@ is, to find it again. An explicit `time` keeps its place, outside the clip too, 
 only the playhead (when no `time` is given) is held to the clip's last tick. `effects.deleteKeyframe`
 returns `{"removed": true}` or `{"removed": false}` (no keyframe sat exactly at `mediaTime`).
 
+`effects.inspect {clip}` reads a clip's effect stack back as plain JSON, so an agent can check what
+it wrote: `{clip, name, track, start, end, sourceIn, speed, reverse, enabled, effects: [{index,
+effect, name, enabled, masks, params: {id: {value, keyframes: [{mediaTime, time, value,
+interpolation, inInfluence, outInfluence}]}}}]}`. Values have the forms `effects.setParam` takes (a
+number, `[x, y]`, a bool, a choice index, `[r, g, b, a]`). `mediaTime` is the time the keyframe
+commands take; `time` is the sequence time it falls on (the `time` of `effects.setParam`), null
+while a frame hold freezes the clip. `sequence.inspect` still shows parameters as debug text with a
+keyframe count only.
+
 ### From an installed release
 
 The release packages ship `filmcraft-cli` alongside the desktop app, so no build is needed:

@@ -4264,6 +4264,7 @@ fn build() -> Vec<CommandSpec> {
     v.extend(crate::keyboard::commands());
     // Ease In / Ease Out / Easy Ease on the given (in the UI: the selected) keyframes
     v.extend(crate::keyframe_move::commands());
+    v.extend(crate::effects_inspect::commands());
     v.extend(crate::project_panel::commands());
     v.extend(crate::media_browser::commands());
     v.extend(crate::paste_media::commands());
@@ -4511,7 +4512,7 @@ pub(crate) fn json_to_param(template: &ParamValue, v: &Value) -> Option<ParamVal
 }
 
 /// Encode the accepted parameter value in the JSON shape returned to command callers.
-fn param_value_to_json(value: &ParamValue) -> Value {
+pub(crate) fn param_value_to_json(value: &ParamValue) -> Value {
     match value {
         ParamValue::Float(value) => json!(value),
         ParamValue::Vec2(value) => json!([value.x, value.y]),
