@@ -57,6 +57,7 @@ pub struct RunParams {
     pub id: String,
     /// Parameters object (see `params` in `command_list`).
     #[serde(default)]
+    #[schemars(with = "Option<serde_json::Map<String, Value>>")]
     pub params: Option<Value>,
 }
 
@@ -66,7 +67,38 @@ pub struct BatchStep {
     pub id: String,
     /// Parameters object.
     #[serde(default)]
+    #[schemars(with = "Option<serde_json::Map<String, Value>>")]
     pub params: Option<Value>,
+}
+
+/// A command's `params` as the engine takes them: an object, `{}` when missing or null.
+///
+/// The schema says object, but an argument without a declared type, or a client that serialises
+/// nested objects, can arrive as a JSON-encoded string (`"{\"name\":\"Edit\"}"`). The engine
+/// reads keys off an object and would see none in a string, so the command ran with its defaults
+/// and reported success (a 23.976 fps "Sequence 01" for a 59.94 fps "Edit"). A string holding an
+/// object is decoded; any other non-object is refused with a message naming what arrived.
+pub(crate) fn command_params(v: Option<Value>) -> Result<Value, String> {
+    match v {
+        None | Some(Value::Null) => Ok(json!({})),
+        Some(Value::Object(m)) => Ok(Value::Object(m)),
+        Some(Value::String(text)) => match serde_json::from_str::<Value>(&text) {
+            Ok(Value::Object(m)) => Ok(Value::Object(m)),
+            _ => {
+                let shown: String = text.chars().take(80).collect();
+                Err(format!("`params` must be a JSON object, got the string {shown:?}"))
+            }
+        },
+        Some(other) => {
+            let kind = match other {
+                Value::Bool(_) => "a boolean",
+                Value::Number(_) => "a number",
+                Value::Array(_) => "an array",
+                _ => "a non-object value",
+            };
+            Err(format!("`params` must be a JSON object, got {kind}"))
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -179,6 +211,7 @@ pub struct ControlParams {
     /// Any control-channel method (e.g. `ui.set`, `ui.scroll`, `ui.timeline.hit`, `ui.playback`).
     pub method: String,
     #[serde(default)]
+    #[schemars(with = "Option<serde_json::Map<String, Value>>")]
     pub params: Option<Value>,
 }
 
@@ -319,7 +352,8 @@ impl FilmcraftMcp {
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
     )]
     async fn command_run(&self, Parameters(p): Parameters<RunParams>) -> Result<CallToolResult, McpError> {
-        wrap(self.run(&p.id, p.params.unwrap_or(json!({}))).await)
+        let params = command_params(p.params).map_err(|m| McpError::invalid_params(m, None))?;
+        wrap(self.run(&p.id, params).await)
     }
 
     #[tool(
@@ -331,7 +365,11 @@ impl FilmcraftMcp {
         let stop = p.stop_on_error.unwrap_or(true);
         let (mut completed, mut failed, mut results) = (0u32, 0u32, Vec::new());
         for st in p.steps {
-            match self.run(&st.id, st.params.unwrap_or(json!({}))).await {
+            let r = match command_params(st.params) {
+                Ok(params) => self.run(&st.id, params).await,
+                Err(m) => Err(AutomationError::Other(format!("{}: {m}", st.id))),
+            };
+            match r {
                 Ok(v) => {
                     completed += 1;
                     results.push(json!({"ok": true, "result": v}));
@@ -534,7 +572,8 @@ impl FilmcraftMcp {
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
     )]
     async fn ui_control(&self, Parameters(p): Parameters<ControlParams>) -> Result<CallToolResult, McpError> {
-        self.ui(&p.method, p.params.unwrap_or(json!({}))).await
+        let params = command_params(p.params).map_err(|m| McpError::invalid_params(m, None))?;
+        self.ui(&p.method, params).await
     }
 }
 
@@ -611,14 +650,14 @@ impl ServerHandler for FilmcraftMcp {
         }
         // A blocking export reports progress and can be cancelled (docs/agents.md § Long exports).
         // Bridge mode too: the app runs it as a job, so it stays responsive (#91, #92).
+        // A refused `params` falls through to command_run, which says why.
         if request.name == "command_run"
             && let Some(a) = &request.arguments
             && let Some(id) = a.get("id").and_then(Value::as_str)
+            && let Ok(params) = command_params(a.get("params").cloned())
+            && crate::long_job::is_long(id, &params)
         {
-            let params = a.get("params").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
-            if crate::long_job::is_long(id, &params) {
-                return Ok(self.run_long(id, params, &context).await.into());
-            }
+            return Ok(self.run_long(id, params, &context).await.into());
         }
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         self.tool_router.call(tcc).await

@@ -132,6 +132,9 @@ driven one app can drive the others.
 - **Strict arguments.** An unknown tool argument is a JSON-RPC `-32602` error that names it and the
   accepted ones (`unknown argument "filtr" for command_list; expected: enabled_only, filter`), not a
   silently ignored key. `command_run.params` goes to the command unchanged.
+  `params` (of `command_run`, of each `command_batch` step and of `ui_control`) is an object in
+  the schema. Some clients send a nested object JSON-encoded as a string: such a string is decoded.
+  Any other type is a `-32602` error naming what arrived, never a command run with its defaults.
 - **Errors.** A failing command is an `isError` result with the engine's message. A line that is not
   JSON gets a `-32700` parse error (id `null`) and the server keeps serving. A command that panics is
   reported as `internal error: …`, and the session stays usable.

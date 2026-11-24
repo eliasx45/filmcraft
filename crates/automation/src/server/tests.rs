@@ -153,6 +153,52 @@ async fn strict_arguments_and_parse_errors() {
     assert_eq!(r["result"]["content"][0]["type"], "image", "{r}");
 }
 
+/// `params` is typed as an object in the schema, a JSON-encoded object string is decoded (some
+/// clients send nested objects that way), and anything else is refused instead of running the
+/// command with its defaults: a 59.94 fps sequence asked for as a string used to come out as a
+/// 23.976 fps "Sequence 01" and report success.
+#[tokio::test(flavor = "multi_thread")]
+async fn command_params_are_an_object_and_a_string_is_never_silently_dropped() {
+    let mut c = Client::start(Session::default());
+    c.init().await;
+    let tools = c.ask(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).await["result"]["tools"].as_array().cloned().unwrap();
+    let schema = |tool: &str| tools.iter().find(|t| t["name"] == tool).map(|t| t["inputSchema"].clone()).unwrap();
+    for (tool, ptr) in [("command_run", "/properties/params"), ("ui_control", "/properties/params"), ("command_batch", "/$defs/BatchStep/properties/params")] {
+        let s = schema(tool);
+        let ty = s.pointer(&format!("{ptr}/type")).cloned().unwrap_or_default();
+        assert!(ty == json!("object") || ty.as_array().is_some_and(|a| a.contains(&json!("object"))), "{tool}: {s}");
+    }
+    let r = c.call(2, "command_run", json!({"id": "file.newSequence", "params": "{\"name\":\"Edit\",\"fps\":59.94}"})).await;
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let r = c.call(3, "command_run", json!({"id": "sequence.inspect"})).await;
+    let v: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(v["name"], "Edit", "{v}");
+    assert_eq!(v["settings"]["frame_rate"], json!({"num": 60000, "den": 1001}), "{v}");
+    // not an object: refused with the reason, nothing runs
+    for (id, bad) in [(4, json!("name=Edit")), (5, json!([1, 2])), (6, json!(3))] {
+        let r = c.call(id, "command_run", json!({"id": "file.newSequence", "params": bad})).await;
+        assert_eq!(r["error"]["code"], -32602, "{r}");
+        assert!(r["error"]["message"].as_str().unwrap().contains("must be a JSON object"), "{r}");
+    }
+    let r = c
+        .call(
+            7,
+            "command_batch",
+            json!({"steps": [{"id": "timeline.setTrack", "params": "{\"track\":\"V1\",\"name\":\"Cam\"}"}, {"id": "timeline.setTrack", "params": "V1"}]}),
+        )
+        .await;
+    let v: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!((v["completed"].as_u64(), v["failed"].as_u64()), (Some(1), Some(1)), "{v}");
+    assert!(v["results"][1]["error"].as_str().unwrap().contains("must be a JSON object"), "{v}");
+    let r = c.call(8, "command_run", json!({"id": "sequence.inspect"})).await;
+    let v: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(v["video"][0]["name"], "Cam", "{v}");
+    let r = c.call(9, "project_inspect", json!({})).await;
+    let v: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let seqs = v["root"]["children"].as_array().unwrap().iter().filter(|i| i["type"] == "Sequence").count();
+    assert_eq!(seqs, 1, "the refused calls made no sequence: {v}");
+}
+
 /// `filmcraft://document` and `filmcraft://commands` are listed and readable as JSON.
 #[tokio::test(flavor = "multi_thread")]
 async fn resources_document_and_commands() {
