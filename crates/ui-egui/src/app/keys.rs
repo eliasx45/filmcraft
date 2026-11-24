@@ -519,3 +519,7 @@ mod exact_modifier_tests {
         assert_eq!(fired(PanelKind::Timeline, Key::Plus, cmd()), equals);
     }
 }
+
+#[cfg(test)]
+#[path = "keys_azerty_tests.rs"]
+mod keys_azerty_tests;
