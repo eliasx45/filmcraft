@@ -215,6 +215,21 @@ pub struct TimelineView {
     /// (`volume`, `pan`, `mute`, `send.<i>.level`, `fx.<slot>.<param>`).
     #[serde(default)]
     pub track_lanes: std::collections::BTreeMap<u64, String>,
+    /// A track name being edited in its header (double-click on the name, or the header menu's
+    /// Rename…); Enter or a click elsewhere applies it through `timeline.setTrack`, Escape drops it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rename_track: Option<TrackRename>,
+}
+
+/// The track name typed so far in a track header ([`TimelineView::rename_track`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrackRename {
+    pub track: u64,
+    pub text: String,
+    /// The field has taken the keyboard focus (it does so once, the first frame it is shown).
+    #[serde(skip)]
+    pub focused: bool,
 }
 
 impl TimelineView {
@@ -247,6 +262,7 @@ impl Default for TimelineView {
             seen_playhead: None,
             fit_empty: None,
             track_lanes: Default::default(),
+            rename_track: None,
         }
     }
 }

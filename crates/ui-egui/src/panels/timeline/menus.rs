@@ -195,6 +195,18 @@ pub(super) fn ruler_menu(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut e
 /// Sequence ▸ Add Tracks… / Delete Tracks… (#1117). The command picked goes to `picked`; automation
 /// ids `timeline.track.<V1|A1…>.menu.<item>`.
 fn track_header_menu(app: &mut FilmcraftApp, ui: &mut egui::Ui, label: &str, track: TrackId, video: bool, picked: &mut Option<(String, Value)>) {
+    // Rename… edits the name in the header (agents set it with `timeline.setTrack {name}`)
+    let name = app.session.active_sequence().and_then(|q| q.track(track)).map(|tr| tr.name.clone());
+    let text = tl!("Rename…");
+    let rename = ui.add_enabled(name.is_some(), egui::Button::new(text));
+    app.auto.add(&format!("timeline.track.{label}.menu.rename"), rename.rect, text);
+    if rename.clicked()
+        && let Some(name) = name
+    {
+        app.ui.timeline.rename_track = Some(crate::state::TrackRename { track: track.0, text: name, focused: false });
+        ui.close();
+    }
+    ui.separator();
     let mut item = |ui: &mut egui::Ui, key: &str, text: &str, command: &str, params: Value| {
         let button = ui.add_enabled(app.session.is_enabled(command), egui::Button::new(text));
         app.auto.add(&format!("timeline.track.{label}.menu.{key}"), button.rect, text);
