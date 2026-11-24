@@ -285,6 +285,37 @@ fn run_keep_going_reports_failures() {
     assert_eq!(lines[1]["ok"], true);
 }
 
+/// A script cannot know the ids its commands will hand out: `"as"` names a line's result and a
+/// later `$name.path` uses it, so a whole edit (new sequence, adjustment layer, placed clip, an
+/// effect on it) runs as one file. An unknown reference fails its line instead of dropping the
+/// parameter.
+#[test]
+fn run_lines_use_ids_from_earlier_lines() {
+    let script = concat!(
+        "{\"id\":\"file.newSequence\",\"params\":{\"name\":\"Refs\",\"fps\":59.94}}\n",
+        "{\"id\":\"file.newAdjustmentLayer\",\"params\":{\"seconds\":10},\"as\":\"adj\"}\n",
+        "{\"id\":\"timeline.place\",\"params\":{\"item\":\"$adj.item\",\"track\":\"V2\",\"seconds\":1,\"duration\":{\"seconds\":2}},\"as\":\"zoom\"}\n",
+        "{\"id\":\"effects.apply\",\"params\":{\"clips\":[\"$zoom.clips.0\"],\"effect\":\"transform\"}}\n",
+        "{\"id\":\"effects.setParam\",\"params\":{\"clip\":\"$zoom.clips.0\",\"effect\":\"$_.applied.0.index\",\"param\":\"scale_height\",\"value\":113.49}}\n",
+        "{\"id\":\"file.newBin\",\"params\":{\"name\":\"$$14k\"}}\n",
+        "{\"id\":\"timeline.place\",\"params\":{\"item\":\"$music.items.0\",\"track\":\"A1\",\"seconds\":0}}\n",
+    );
+    let mut child = crate::filmcraft_command().args(["--keep-going", "run", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let lines: Vec<Value> = String::from_utf8_lossy(&out.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.len(), 7, "{lines:?}");
+    for l in &lines[..6] {
+        assert_eq!(l["ok"], true, "{l}");
+    }
+    assert_eq!(lines[4]["result"]["param"], "scale_height", "{}", lines[4]);
+    assert_eq!(lines[4]["result"]["value"], 113.49, "{}", lines[4]);
+    // the last line names a result no line kept: it fails and says how to fix it
+    assert_eq!(lines[6]["ok"], false);
+    assert!(lines[6]["error"].as_str().unwrap().contains("\"as\": \"music\""), "{}", lines[6]);
+    assert_eq!(out.status.code(), Some(1));
+}
+
 #[test]
 fn export_wav_waits_for_job() {
     let dir = private_dir("fc-cli-x");

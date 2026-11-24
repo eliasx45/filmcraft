@@ -33,6 +33,7 @@ macro_rules! out {
 mod args;
 mod probe;
 mod project_lock;
+mod script_refs;
 
 use args::{Args, parse_value};
 use filmcraft_automation::BridgeClient;
@@ -72,7 +73,9 @@ SUBCOMMANDS
   exec <id> '<json params>'     same, params as one JSON object
   run <script.jsonl | ->        run commands, one {\"id\",\"params\"} per line (# comments ok), in
                                 order: file.exportMedia waits for its file before the next line
-                                (and before exit) unless its params say \"wait\": false
+                                (and before exit) unless its params say \"wait\": false.
+                                \"as\": \"name\" keeps a line's result; a later param \"$name.items.0\"
+                                is replaced by that value ($_ = the last result, $$ = a literal $)
   commands [filter] [--json]    list commands (id, label, shortcut, params)
   describe <id>                 one command as JSON (menu, shortcut, params, enabled now)
   inspect [project|sequence]    project tree or active sequence as JSON (default: both)
@@ -424,11 +427,28 @@ async fn cli_run(a: &Args) {
     let _lock = project_lock::for_save(a);
     let mut b = Backend::open(a);
     let mut failed = 0;
+    // results of earlier lines, for `"as"` names and `$name.path` references (script_refs)
+    let mut vars: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
     for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty() && !l.trim_start().starts_with('#')) {
         let v: Value = serde_json::from_str(line).unwrap_or_else(|e| usage(format!("line {}: {e}", n + 1)));
         let id = v["id"].as_str().unwrap_or_else(|| usage(format!("line {}: missing \"id\"", n + 1)));
-        match b.exec(id, v.get("params").cloned().unwrap_or(json!({}))).await {
-            Ok(r) => outln!("{}", json!({"line": n + 1, "id": id, "ok": true, "result": r})),
+        let name = match v.get("as") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if script_refs::is_name(s) && s != script_refs::LAST => Some(s.clone()),
+            Some(other) => usage(format!("line {}: \"as\" must be a name (letters, digits, _), not {other}", n + 1)),
+        };
+        let result = match script_refs::resolve(&v.get("params").cloned().unwrap_or(json!({})), &vars) {
+            Ok(params) => b.exec(id, params).await,
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok(r) => {
+                outln!("{}", json!({"line": n + 1, "id": id, "ok": true, "result": r}));
+                if let Some(name) = name {
+                    vars.insert(name, r.clone());
+                }
+                vars.insert(script_refs::LAST.to_string(), r);
+            }
             Err(e) => {
                 outln!("{}", json!({"line": n + 1, "id": id, "ok": false, "error": e}));
                 failed += 1;

@@ -290,6 +290,17 @@ filmcraft-cli --bridge 127.0.0.1:9876 exec window.workspace.color   # the runnin
 strings; dotted keys nest (`color.r=1`). `run` prints one JSON line per command
 (`{"line","id","ok","result"|"error"}`) and stops at the first failure unless `--keep-going`.
 `--save` writes back to `--project`; `--save-as path` writes elsewhere.
+A `run` line may name its result with `"as": "name"`; a later line's params then use
+`"$name.items.0"` (a dot path into that result, `$_` for the last line that succeeded, `$$` for a
+literal `$`), so one script can use the ids its own commands hand out:
+
+```jsonl
+{"id":"file.import","params":{"paths":["/media/voice.wav"]},"as":"media"}
+{"id":"timeline.place","params":{"item":"$media.items.0","track":"A1","seconds":0},"as":"vo"}
+{"id":"effects.setParam","params":{"clip":"$vo.clips.0","effect":"volume","param":"level","value":-3}}
+```
+
+A name no earlier line defined, or a path that is not in its result, fails that line.
 
 Runs that save over the project they opened take turns, so parallel scripts don't lose edits. Each
 holds an OS lock on `.<name>.lock` next to the project from before it reads the file until it exits;
