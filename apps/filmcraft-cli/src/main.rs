@@ -116,8 +116,10 @@ OPTIONS
                                 project take turns, so each edits what the last one saved
   --save-as <p.fcproj>          save the project to this path when done
   --bridge <127.0.0.1:PORT>     send commands to the running app (`filmcraft --control PORT`)
-  --data-dir <dir>              FilmCraft data directory for user export presets (headless;
-                                default: the app's data directory)
+  --data-dir <dir>              FilmCraft data directory for user export presets and
+                                preferences.json (headless; default: the app's data directory)
+  --no-user-prefs               headless: ignore preferences.json and use FilmCraft's defaults
+                                (default transitions, still duration, ...): for hermetic runs
   --keep-going                  `run`: report failing lines and continue
   --compact                     one-line JSON output
 
@@ -188,6 +190,15 @@ impl Backend {
         // user export presets (and other per-user libraries) from the data directory
         if let Some(dir) = a.opt("--data-dir").map(std::path::PathBuf::from).or_else(filmcraft_engine::autosave::default_data_dir) {
             s.export_presets.set_dir(&dir);
+            // the user's preferences, as the app reads them (default transition lengths, still
+            // duration, timeline settings), so an agent edits like the user does; read, never
+            // written (the session has no preferences file to save to)
+            if !a.flag("--no-user-prefs") {
+                let prefs = filmcraft_engine::autosave::Preferences::load(&dir.join("preferences.json"));
+                if let Err(e) = s.set_prefs(prefs) {
+                    diag(format_args!("filmcraft-cli: preferences: {e}"));
+                }
+            }
         }
         if let Some(p) = a.opt("--project") {
             if let Err(e) = s.execute("file.open", json!({"path": p})) {
@@ -588,7 +599,8 @@ async fn cli_render(a: &Args) {
 }
 
 async fn cli_mcp(a: &Args) {
-    if let Some(opt) = a.unknown_opt(&["--bridge", "--project", "--demo", "--data-dir", "--automation-read-root", "--automation-write-root"]) {
+    if let Some(opt) = a.unknown_opt(&["--bridge", "--project", "--demo", "--data-dir", "--no-user-prefs", "--automation-read-root", "--automation-write-root"])
+    {
         usage(format!("unknown mcp option `{opt}`"));
     }
     // An agent entry point confines its file access (AGENTS.md rule 18): it does not start without

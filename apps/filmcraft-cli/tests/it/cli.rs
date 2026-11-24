@@ -391,6 +391,87 @@ fn relative_paths_in_commands_are_the_callers() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Headless sessions read the user's preferences.json from the data directory, as the app does,
+/// so an agent's default transitions are the user's (here 5 frames of video, 3 of audio instead
+/// of FilmCraft's 30 frames and 1 second), also while confined to roots that don't hold the data
+/// directory. `--no-user-prefs` keeps FilmCraft's defaults.
+#[test]
+fn headless_sessions_use_the_users_preferences_unless_told_not_to() {
+    let dir = private_dir("fc-cli-prefs");
+    let (data, edit) = (dir.join("data"), dir.join("edit"));
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&edit).unwrap();
+    let prefs =
+        json!({"timeline": {"videoTransitionDuration": 5, "videoTransitionUnit": "frames", "audioTransitionDuration": 3, "audioTransitionUnit": "frames"}});
+    std::fs::write(data.join("preferences.json"), prefs.to_string()).unwrap();
+    let data_s = data.to_string_lossy().into_owned();
+    // a default transition on the first picture and the first sound of the demo, in frames
+    let script = concat!(
+        r#"{"id":"sequence.inspect","as":"q"}"#,
+        "\n",
+        r#"{"id":"sequence.applyVideoTransition","params":{"clip":"$q.video.0.items.0.clip","edge":"in"}}"#,
+        "\n",
+        r#"{"id":"sequence.applyAudioTransition","params":{"clip":"$q.audio.0.items.0.clip","edge":"in"}}"#,
+        "\n",
+        r#"{"id":"sequence.inspect"}"#,
+        "\n",
+    );
+    let lengths = |q: &Value| {
+        let rate = &q["settings"]["frame_rate"];
+        let frame = 254_016_000_000 * rate["den"].as_i64().unwrap() / rate["num"].as_i64().unwrap();
+        let d = |k: &str| q[k][0]["transitions"][0]["duration"].as_i64().map_or(-1, |t| t / frame);
+        (d("video"), d("audio"), 254_016_000_000 / frame)
+    };
+    let run = |mut c: Command| {
+        let mut child = c.args(["--data-dir", &data_s, "--demo", "run", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        let last: Value = serde_json::from_str(String::from_utf8_lossy(&out.stdout).lines().last().unwrap()).unwrap();
+        lengths(&last["result"])
+    };
+    let (v, a, _) = run(crate::user_prefs_command());
+    assert_eq!((v, a), (5, 3), "the user's default transitions");
+    let (v, a, fps) = run(crate::filmcraft_command());
+    // --no-user-prefs: FilmCraft's 30 frames and 1 second (a whole number of frames at 23.976)
+    assert_eq!(v, 30);
+    assert!((fps..=fps + 1).contains(&a), "{a} frames of audio at {fps} fps");
+    // the MCP server, confined to a folder that does not hold the data directory, still reads it
+    let edit_s = edit.to_string_lossy().into_owned();
+    let mut child = crate::user_prefs_command()
+        .args(["--data-dir", &data_s, "mcp", "--demo", "--automation-read-root", &edit_s, "--automation-write-root", &edit_s])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut ask = |id: u64, method: &str, params: Value| -> Value {
+        writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).unwrap();
+        loop {
+            let mut line = String::new();
+            assert!(std::io::BufRead::read_line(&mut stdout, &mut line).unwrap() > 0, "the server closed stdout");
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v["id"] == id {
+                return v;
+            }
+        }
+    };
+    let text = |r: &Value| -> Value { serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap() };
+    ask(0, "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}));
+    let call = |cmd: &str, params: Value| json!({"name": "command_run", "arguments": {"id": cmd, "params": params}});
+    let q = text(&ask(1, "tools/call", call("sequence.inspect", json!({}))));
+    let clip = q["video"][0]["items"][0]["clip"].clone();
+    ask(2, "tools/call", call("sequence.applyVideoTransition", json!({"clip": clip, "edge": "in"})));
+    let q = text(&ask(3, "tools/call", call("sequence.inspect", json!({}))));
+    assert_eq!(lengths(&q).0, 5, "the confined MCP server uses the user's preferences");
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn export_wav_waits_for_job() {
     let dir = private_dir("fc-cli-x");
