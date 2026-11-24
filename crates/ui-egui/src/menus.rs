@@ -134,6 +134,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     uic!("window.workspace.saveChanges", "Save Changes to this Workspace", ["Window", "Workspaces"], None),
     uic!("window.workspace.saveAs", "Save as New Workspace…", ["Window", "Workspaces"], None),
     uic!("window.workspace.edit", "Edit Workspaces…", ["Window", "Workspaces"], None),
+    // user profiles (fork, `profiles.rs`): one person's keyboard, workspaces and settings together
+    uic!("profile.elias", "Elias Premiere (AZERTY)", ["Window", "User Profiles"], None),
     // Premiere's Workspace 1–9: the workspace at that place in Window ▸ Workspaces (fork; no
     // default keys, the Elias Premiere preset puts them on ⌥⇧1…9)
     uic!("window.workspace.slot1", "Workspace 1", [], None),
@@ -359,6 +361,12 @@ pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut
         return Ok(Value::Null);
     }
     if let Some(r) = crate::panels::workspaces::route(app, id, &params) {
+        return r;
+    }
+    if let Some(r) = crate::profiles::route(app, ctx, id, &params) {
+        if let Err(e) = &r {
+            app.ui.status = e.clone();
+        }
         return r;
     }
     if let Some(t) = id.strip_prefix("tool.") {

@@ -141,13 +141,13 @@ pub type Layout = craft_ui::docking::Layout<PanelKind>;
 /// What a saved workspace stores: its layout, closed panels and lock.
 pub type Workspace = craft_ui::docking::Workspace<PanelKind>;
 
-fn tabs(p: &[PanelKind], active: usize) -> Node<PanelKind> {
+pub(crate) fn tabs(p: &[PanelKind], active: usize) -> Node<PanelKind> {
     Node::Tabs { panels: p.to_vec(), active }
 }
-fn hsplit(size: SplitSize, a: Node<PanelKind>, b: Node<PanelKind>) -> Node<PanelKind> {
+pub(crate) fn hsplit(size: SplitSize, a: Node<PanelKind>, b: Node<PanelKind>) -> Node<PanelKind> {
     Node::Split { axis: SplitAxis::Horizontal, size, first: Box::new(a), second: Box::new(b) }
 }
-fn vsplit(size: SplitSize, a: Node<PanelKind>, b: Node<PanelKind>) -> Node<PanelKind> {
+pub(crate) fn vsplit(size: SplitSize, a: Node<PanelKind>, b: Node<PanelKind>) -> Node<PanelKind> {
     Node::Split { axis: SplitAxis::Vertical, size, first: Box::new(a), second: Box::new(b) }
 }
 
