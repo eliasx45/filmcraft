@@ -310,9 +310,63 @@ pub fn is_cpu_frame(project: &Project, seq_id: ItemId, t: Tick, opts: RenderOpti
 
 /// The frames [`plan_frame`] does not plan: an HDR / wide-gamut sequence composites and converts
 /// on the CPU, and so does a frame with an adjustment layer the device (`caps`) can't run or a
-/// complex transition anywhere at `t` (whole-frame fallback).
+/// complex transition anywhere at `t`, and a frame that mixes layers on a sequence with Composite
+/// in Linear Color off (the GPU compositor mixes in linear light) (whole-frame fallback).
 fn whole_frame_on_cpu(project: &Project, seq: &Sequence, t: Tick, scale: f32, caps: DeviceCaps) -> bool {
-    !seq.settings.color.is_plain() || !layered_at(project, seq, t, scale, caps)
+    !seq.settings.color.is_plain() || display_mix_at(project, seq, t) || !layered_at(project, seq, t, scale, caps)
+}
+
+/// Whether `seq` composites in display space ([`filmcraft_project::SequenceSettings::display_compositing`])
+/// and its frame at `t` may come out differently from the GPU compositor's linear-light mix: a
+/// transition, two or more visible pictures, an adjustment layer that is faded, masked or blended,
+/// or one picture that is not plain and opaque (it may leave pixels partly transparent, which show
+/// over black in code values; see [`crate::blend::display_over_black`]). One opaque picture placed
+/// as it is, under any number of plain adjustment layers (a Transform zoom), comes out the same in
+/// either space and stays on the GPU.
+pub(crate) fn display_mix_at(project: &Project, seq: &Sequence, t: Tick) -> bool {
+    if !seq.settings.display_compositing() {
+        return false;
+    }
+    let mut layers = Vec::new();
+    for tr in seq.video_tracks.iter().filter(|tr| tr.enabled) {
+        if tr.transitions.iter().any(|x| x.range().contains(t)) {
+            return true;
+        }
+        if let Some(it) = tr.item_at(t).filter(|it| it.enabled) {
+            if is_adjustment(project, it) {
+                // at 100 %, Normal and unmasked an adjustment layer replaces the picture under it
+                // with that picture adjusted: nothing is mixed (what a Transform moves off leaves
+                // only an anti-aliased edge)
+                let (op, bl) = crate::opacity_blend(it, it.effect_time_at(t));
+                if op >= 1.0 && bl == Blend::Normal && !it.has_opacity_masks() {
+                    continue;
+                }
+                return true;
+            }
+            layers.push(it);
+        }
+    }
+    match layers.as_slice() {
+        [] => false,
+        [it] => !plain_opaque_picture(project, seq, it, t),
+        _ => true,
+    }
+}
+
+/// A media clip whose picture has no alpha, drawn as it is: Opacity 100 % Normal, no masks, no
+/// standard effects, and Motion mapping its frame onto the sequence frame pixel for pixel.
+fn plain_opaque_picture(project: &Project, seq: &Sequence, it: &TrackItem, t: Tick) -> bool {
+    let Some(media) = project.item(it.item).and_then(|p| p.as_media()) else { return false };
+    let Some(video) = media.info.video.as_ref() else { return false };
+    let mt = it.effect_time_at(t);
+    let (op, bl) = crate::opacity_blend(it, mt);
+    !video.has_alpha
+        && op >= 1.0
+        && bl == Blend::Normal
+        && !it.has_opacity_masks()
+        && !it.effects.iter().any(|e| e.enabled && e.def().is_some_and(|d| !d.intrinsic))
+        && (video.width, video.height) == (seq.settings.width, seq.settings.height)
+        && near_identity(&motion_matrix(seq, it, (video.width, video.height), Some(media.pixel_aspect()), mt))
 }
 
 fn is_adjustment(project: &Project, it: &TrackItem) -> bool {
@@ -480,6 +534,7 @@ fn push_tracks(sc: Scene, layers: &mut PlanStack) {
 fn nest_is_plain(project: &Project, seq: &Sequence, nested: &Sequence, ft: Tick, scale: f32, caps: DeviceCaps) -> bool {
     nested.settings.color == seq.settings.color
         && (nested.settings.width, nested.settings.height) == (seq.settings.width, seq.settings.height)
+        && !display_mix_at(project, nested, ft)
         && layered_at(project, nested, ft, scale, caps)
         && !nested.video_tracks.iter().any(|tr| tr.enabled && tr.item_at(ft).is_some_and(|i| i.enabled && is_adjustment(project, i)))
         && !nested.video_tracks.iter().any(|tr| tr.enabled && tr.transitions.iter().any(|t| t.range().contains(ft) && !simple_transition(&t.effect.effect)))

@@ -15,7 +15,11 @@ pub(super) fn sequence_from_clip(s: &mut Session, p: &Value) -> Result<Value> {
     let pi = s.project.item(first).ok_or_else(|| bad("file.newSequenceFromClip", "no such item"))?.clone();
     let mut settings = match &pi.kind {
         ItemKind::Sequence(q) => q.settings.clone(),
-        _ => media_root(&s.project, first).map(|(_, m, _)| crate::commands::default_seq_settings_for(m)).unwrap_or_default(),
+        // a new sequence composites as `file.newSequence` makes them (Composite in Linear Color off)
+        _ => filmcraft_project::SequenceSettings {
+            linear_compositing: false,
+            ..media_root(&s.project, first).map(|(_, m, _)| crate::commands::default_seq_settings_for(m)).unwrap_or_default()
+        },
     };
     if let ItemKind::AdjustmentLayer { width, height, rate, .. } = &pi.kind {
         settings.width = *width;

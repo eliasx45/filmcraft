@@ -853,10 +853,22 @@ fn param_by_premiere_id(effect_id: &str, id: i32) -> Option<&'static str> {
             3 => "feather",
             _ => return None,
         },
+        // Premiere's Circle: 3 is Edge (it was mapped to Color, so an Edge index became a colour),
+        // 4 the contextual Thickness / Edge Radius slider, 5 and 8 the Feather group's start and
+        // end, 9 the unnamed Invert Circle, 12 Blending Mode (2 = Stencil Alpha, which our list
+        // keeps at the same index)
         "circle" => match id {
             1 => "center",
             2 => "radius",
-            3 => "color",
+            3 => "edge",
+            4 => "thickness",
+            5 | 8 => "",
+            6 => "feather_outer",
+            7 => "feather_inner",
+            9 => "invert",
+            10 => "color",
+            11 => "opacity",
+            12 => "blend",
             _ => return None,
         },
         "opacity" => match id {

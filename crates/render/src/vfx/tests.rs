@@ -1593,3 +1593,46 @@ fn lengths_past_the_picture_keep_their_fade_and_weighting() {
     let (glint_32, glint_320) = (total(&render("glint", 32.0)), total(&render("glint", 320.0)));
     assert!((glint_32 - glint_320).abs() > 0.01 * glint_32.abs(), "glint weighting follows the requested length: {glint_32} vs {glint_320}");
 }
+
+/// The fork's Ultra Key fit (09354ca3, fitted to Premiere 25 renders) must survive upstream syncs.
+/// His two stacked keys from the Tatiana projects: a green key (9/84/2, Transparency 36,
+/// Highlight 0, Shadow 0, Pedestal 57, Custom) keys the studio wall (46/166/94) that a
+/// narrow hue test around the key's chroma left standing, and keeps skin and clothing; a black key
+/// (0/0/0) runs no spill suppression, so it leaves the colours of what it keeps alone.
+#[test]
+fn ultra_key_keeps_the_premiere_fit() {
+    let px = |c: [u8; 3]| solid(4, 4, [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0]);
+    let mut green = inst("ultra_key");
+    set(&mut green, "setting", ParamValue::Choice(3));
+    set(&mut green, "key_color", ParamValue::Color([9.0 / 255.0, 84.0 / 255.0, 2.0 / 255.0, 1.0]));
+    for (k, v) in [("transparency", 36.0), ("highlight", 0.0), ("shadow", 0.0), ("tolerance", 50.0), ("pedestal", 57.0)] {
+        setf(&mut green, k, v);
+    }
+    let a = |e: &EffectInstance, c: [u8; 3]| run("ultra_key", e, &px(c), &cx()).get(1, 1)[3];
+    // the studio wall (two tones read off the YT-5 footage, and the one the fit was made for) and
+    // the key colour go; the pre-fit matte left this wall near 1
+    for c in [[9u8, 84, 2], [14, 102, 46], [12, 90, 36], [28, 125, 48]] {
+        assert!(a(&green, c) < 0.01, "{c:?} alpha {}", a(&green, c));
+    }
+    let wall = a(&green, [46, 166, 94]);
+    assert!((wall - 0.068).abs() < 0.01, "the 46/166/94 wall keys to the fitted 0.068 (Choke / Soften clear the rest), got {wall}");
+    // the person stays: skin, a dark navy jumper, a white shirt, grey, a dark brown
+    for c in [[205u8, 150, 125], [30, 35, 60], [235, 235, 230], [128, 128, 128], [42, 38, 38]] {
+        assert!(a(&green, c) > 0.98, "{c:?} alpha {}", a(&green, c));
+    }
+    // Pedestal (c = p / (p + 100)) only pulls low matte values down to transparent
+    let mut no_ped = green.clone();
+    setf(&mut no_ped, "pedestal", 0.0);
+    let (with, without) = (a(&green, [46, 166, 94]), a(&no_ped, [46, 166, 94]));
+    assert!(with < without, "{with} {without}");
+    assert!((with - ((without - 0.57 / 1.57) / (1.0 - 0.57 / 1.57)).max(0.0)).abs() < 1e-4, "c = p / (p + 100): {with} vs {without}");
+    // the black key has no hue to key or suppress: a saturated green keeps its exact colour
+    let mut black = inst("ultra_key");
+    set(&mut black, "setting", ParamValue::Choice(3));
+    set(&mut black, "key_color", ParamValue::Color([0.0, 0.0, 0.0, 1.0]));
+    let g = px([60, 170, 90]);
+    let o = run("ultra_key", &black, &g, &cx());
+    for k in 0..3 {
+        assert!((o.get(1, 1)[k] - g.get(1, 1)[k]).abs() < 1e-5, "no spill suppression for an achromatic key: {:?} vs {:?}", o.get(1, 1), g.get(1, 1));
+    }
+}

@@ -386,8 +386,10 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     };
                     // Scale Width while Uniform Scale is on: greyed out, neither its value nor its
                     // graphs dragged or typed (#4381). Only that row gets a scope: an empty one
-                    // (a parameter the instance lacks) would still add a row gap.
-                    if ignored_by_uniform_scale(it, e, pd.id, mt_now) {
+                    // (a parameter the instance lacks) would still add a row gap. The same for a
+                    // parameter the effect's other settings make do nothing (Circle's Thickness
+                    // without an Edge, its Color under Stencil Alpha).
+                    if ignored_by_uniform_scale(it, e, pd.id, mt_now) || filmcraft_project::effect::param_inert(e, pd.id) {
                         bui.add_enabled_ui(false, rows);
                     } else {
                         rows(bui);
@@ -735,7 +737,9 @@ pub(crate) fn param_row(
     }
     x += 14.0;
     let vx = r.min.x + (r.width() * 0.5).max(150.0);
-    row_label(ui, pos2(x, r.center().y), crate::i18n::t(pd.label), vx - 6.0 - x, Tokens::ui(12.0), t.text);
+    // a label that follows the effect's other settings (Circle's Thickness reads Edge Radius)
+    let label = if mask.is_none() { filmcraft_project::effect::param_label(e, pd) } else { pd.label };
+    row_label(ui, pos2(x, r.center().y), crate::i18n::t(label), vx - 6.0 - x, Tokens::ui(12.0), t.text);
     // double-clicking a property's name resets it, as the reset button at the row's end does (a
     // click on the value itself starts typing, so the name is the double-click target)
     if mask.is_none() {
@@ -744,7 +748,7 @@ pub(crate) fn param_row(
         // scrolled partly out of view is registered
         let shown = name.intersect(ui.clip_rect());
         if shown.is_positive() {
-            app.auto.add(&format!("effectControls.{}.{idx}.{}.name", e.effect, pkey), shown, crate::i18n::t(pd.label));
+            app.auto.add(&format!("effectControls.{}.{idx}.{}.name", e.effect, pkey), shown, crate::i18n::t(label));
         }
         if row.double_clicked() && row.interact_pointer_pos().is_some_and(|p| name.contains(p)) {
             actions.push(("effects.resetParam".into(), json!({"clip": clip.0, "effect": idx, "param": pd.id})));
@@ -2503,5 +2507,114 @@ mod uniform_scale_tests {
         for ((case, it), render) in variants(transform).into_iter().zip([true, false, false]) {
             assert_eq!(ignored_by_uniform_scale(&it, &it.effects[transform], "scale_width", mt), render, "transform ({case})");
         }
+    }
+}
+
+#[cfg(test)]
+mod circle_tests {
+    //! Circle's Edge / Feather / Invert / Blending Mode rows: every parameter has a row, the
+    //! Thickness slider reads "Edge Radius" while Edge is Edge Radius, and a row whose parameter
+    //! does nothing (Thickness without an Edge, Color under Stencil Alpha) is greyed out.
+    use super::*;
+
+    struct Panel {
+        app: FilmcraftApp,
+        ctx: egui::Context,
+        clip: ClipId,
+        idx: usize,
+        time: f64,
+    }
+
+    impl Panel {
+        fn new() -> Panel {
+            let mut s = filmcraft_engine::Session::default();
+            s.execute("file.openDemoProject", json!({})).unwrap();
+            let clip = s.active_sequence().unwrap().video_tracks[0].items[0].id;
+            s.execute("effects.apply", json!({"clips": [clip.0], "effect": "circle"})).unwrap();
+            s.execute("timeline.select", json!({"clips": [clip.0]})).unwrap();
+            let idx = s.active_sequence().unwrap().find_item(clip).unwrap().1.effects.iter().position(|e| e.effect == "circle").unwrap();
+            let app = FilmcraftApp::new(s);
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx, &app.tokens);
+            let mut p = Panel { app, ctx, clip, idx, time: 0.0 };
+            p.frame(vec![]);
+            p
+        }
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            self.time += 0.1;
+            self.app.auto.begin_frame();
+            let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 2400.0));
+            let app = &mut self.app;
+            let mut out = self.ctx.run_ui(egui::RawInput { time: Some(self.time), events, ..Default::default() }, |ui| show(app, ui, rect));
+            out.textures_delta.clear();
+        }
+        fn set(&mut self, param: &str, value: Value) {
+            self.app.session.execute("effects.setParam", json!({"clip": self.clip.0, "effect": "circle", "param": param, "value": value})).unwrap();
+            self.frame(vec![]);
+            self.frame(vec![]);
+        }
+        fn row(&self, param: &str) -> Option<crate::automation::Element> {
+            self.app.auto.find(&format!("effectControls.circle.{}.{param}.name", self.idx)).cloned()
+        }
+        fn value(&self, param: &str) -> ParamValue {
+            self.app.session.active_sequence().unwrap().find_item(self.clip).unwrap().1.effects[self.idx].params[param].value.clone()
+        }
+        /// Drag the value right of `param`'s name 60 points to the right.
+        fn drag(&mut self, param: &str) {
+            let [x, y, w, h] = self.row(param).expect("row drawn").rect;
+            let start = pos2(x + w + 12.0, y + h / 2.0);
+            let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            self.frame(vec![egui::Event::PointerMoved(start), button(start, true)]);
+            for dx in [20.0, 40.0, 60.0] {
+                self.frame(vec![egui::Event::PointerMoved(start + vec2(dx, 0.0))]);
+            }
+            self.frame(vec![button(start + vec2(60.0, 0.0), false)]);
+            self.frame(vec![]);
+        }
+    }
+
+    #[test]
+    fn every_circle_parameter_has_a_row_with_its_label() {
+        let p = Panel::new();
+        for (param, label) in [
+            ("center", "Center"),
+            ("radius", "Radius"),
+            ("edge", "Edge"),
+            ("thickness", "Thickness"),
+            ("feather_outer", "Feather Outer Edge"),
+            ("feather_inner", "Feather Inner Edge"),
+            ("invert", "Invert Circle"),
+            ("color", "Color"),
+            ("opacity", "Opacity"),
+            ("blend", "Blending Mode"),
+        ] {
+            let row = p.row(param).unwrap_or_else(|| panic!("no row for {param}"));
+            assert_eq!(row.label, label, "{param}");
+        }
+        assert_eq!(p.value("blend"), ParamValue::Choice(filmcraft_project::effect::CIRCLE_BLEND_NORMAL), "a new Circle draws over the clip");
+    }
+
+    #[test]
+    fn thickness_reads_edge_radius_and_is_greyed_without_an_edge() {
+        let mut p = Panel::new();
+        // Edge None: Thickness does nothing, so dragging it changes nothing
+        p.drag("thickness");
+        assert_eq!(p.value("thickness"), ParamValue::Float(10.0), "greyed out while Edge is None");
+        p.set("edge", json!("Edge Radius"));
+        assert_eq!(p.row("thickness").unwrap().label, "Edge Radius");
+        p.set("edge", json!("Thickness"));
+        assert_eq!(p.row("thickness").unwrap().label, "Thickness");
+        p.drag("thickness");
+        assert!(p.value("thickness").as_f64().unwrap() > 10.0, "editable with an Edge: {:?}", p.value("thickness"));
+    }
+
+    #[test]
+    fn radius_stays_editable_under_stencil_alpha() {
+        let mut p = Panel::new();
+        p.set("blend", json!("Stencil Alpha"));
+        assert_eq!(p.value("blend"), ParamValue::Choice(filmcraft_project::effect::CIRCLE_BLEND_STENCIL_ALPHA));
+        assert_eq!(p.row("blend").unwrap().label, "Blending Mode");
+        p.drag("radius");
+        assert!(p.value("radius").as_f64().unwrap() > 75.0, "{:?}", p.value("radius"));
     }
 }

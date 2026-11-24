@@ -12,6 +12,7 @@
 pub mod audio;
 pub mod audio_fx;
 pub mod blend;
+mod circle;
 pub mod color_match;
 pub mod colorman;
 pub mod effects;
@@ -236,6 +237,8 @@ fn seq_canvas(project: &Project, seq: &Sequence, t: Tick, opts: RenderOptions, s
         return canvas;
     }
     let tc = format_time(t, seq.settings.frame_rate, seq.settings.drop_frame, TimeDisplay::Timecode, seq.settings.sample_rate as i64);
+    // Composite in Linear Color off: layers, Opacity, blend modes and transitions mix code values
+    let display = seq.settings.display_compositing();
     for (ti, track) in seq.video_tracks.iter().enumerate() {
         // A cancelled frame job (playback moved on) stops here; its result is discarded.
         if filmcraft_media::cancel::cancelled() {
@@ -252,7 +255,7 @@ fn seq_canvas(project: &Project, seq: &Sequence, t: Tick, opts: RenderOptions, s
             // with its effects, so a dissolve fades the effects in or out.
             let layer = |i: &TrackItem, below: &Image| -> Option<(Image, Blend)> {
                 if is_adjustment(project, i) {
-                    return opts.effects.then(|| adjustment_layer(project, seq, i, t, opts, &tc, below));
+                    return opts.effects.then(|| adjustment_layer(project, seq, i, t, opts, &tc, below, display));
                 }
                 item_layer(project, seq, i, t, opts, sources, &tc).map(|(img, op, bl)| (with_opacity(img, op), bl))
             };
@@ -265,17 +268,28 @@ fn seq_canvas(project: &Project, seq: &Sequence, t: Tick, opts: RenderOptions, s
                 (Some((_, x)), None) | (None, Some((_, x))) => *x,
                 _ => Blend::Normal,
             };
-            let la = la.map(|l| l.0).unwrap_or_else(|| Image::new(w, h));
-            let lb = lb.map(|l| l.0).unwrap_or_else(|| Image::new(w, h));
+            let mut la = la.map(|l| l.0).unwrap_or_else(|| Image::new(w, h));
+            let mut lb = lb.map(|l| l.0).unwrap_or_else(|| Image::new(w, h));
             let p = tr.progress(t) as f32;
+            // in display space a transition mixes code values (a Cross Dissolve's midpoint is the
+            // average of the two pictures' code values); Film Dissolve is a linear-light dissolve by
+            // definition and keeps its own curve
+            let coded = display && !transitions::linear_light(&tr.effect);
+            if coded {
+                blend::to_display(&mut la);
+                blend::to_display(&mut lb);
+            }
             // Reverse plays the transition backwards (e.g. an iris closing on the outgoing clip)
             // while still going from A to B.
-            let mixed = if tr.reverse {
+            let mut mixed = if tr.reverse {
                 transitions::apply_scaled(&tr.effect, &lb, &la, 1.0 - p, opts.scale)
             } else {
                 transitions::apply_scaled(&tr.effect, &la, &lb, p, opts.scale)
             };
-            blend::composite(canvas.get(), &mixed, 1.0, bl);
+            if coded {
+                blend::from_display(&mut mixed);
+            }
+            blend::composite_in(canvas.get(), &mixed, 1.0, bl, display);
             continue;
         }
         let Some(item) = track.item_at(t) else { continue };
@@ -287,13 +301,13 @@ fn seq_canvas(project: &Project, seq: &Sequence, t: Tick, opts: RenderOptions, s
                 continue;
             }
             let below = canvas.snapshot();
-            let (adj, bl) = adjustment_layer(project, seq, item, t, opts, &tc, &below);
+            let (adj, bl) = adjustment_layer(project, seq, item, t, opts, &tc, &below, display);
             if bl == Blend::Normal {
                 // The adjusted picture already replaces the original (see `adjustment_layer`).
                 canvas.set(adj);
             } else {
                 let mut out = below;
-                blend::composite(&mut out, &adj, 1.0, bl);
+                blend::composite_in(&mut out, &adj, 1.0, bl, display);
                 canvas.set(out);
             }
             continue;
@@ -304,12 +318,12 @@ fn seq_canvas(project: &Project, seq: &Sequence, t: Tick, opts: RenderOptions, s
                     // mixing an opaque layer over transparent black gives the layer itself
                     canvas.set(image);
                 } else {
-                    blend::composite(canvas.get(), &image, opacity, bl);
+                    blend::composite_in(canvas.get(), &image, opacity, bl, display);
                     pool::recycle_f32(image.px);
                 }
             }
             Some(Layer::Region { image, x, y, opacity, blend: bl }) => {
-                blend::composite_at(canvas.get(), &image, x, y, opacity, bl);
+                blend::composite_at_in(canvas.get(), &image, x, y, opacity, bl, display);
                 pool::recycle_f32(image.px);
             }
             Some(Layer::Frame { frame, n, opacity, blend: bl }) => {
@@ -317,12 +331,20 @@ fn seq_canvas(project: &Project, seq: &Sequence, t: Tick, opts: RenderOptions, s
                     canvas.set_frame(frame, n);
                 } else {
                     let image = frame_image(&frame, n);
-                    blend::composite(canvas.get(), &image, opacity, bl);
+                    blend::composite_in(canvas.get(), &image, opacity, bl, display);
                     pool::recycle_f32(image.px);
                 }
             }
             None => {}
         }
+    }
+    // Composite in Linear Color off: a picture left partly transparent at the top (a fade from
+    // black, an overlay over nothing) shows over black in code values, as Premiere's does
+    if opts.depth == 0
+        && display
+        && let Some(img) = canvas.img.as_mut()
+    {
+        blend::display_over_black(img);
     }
     if opts.depth == 0 && !opts.working_output && !colorman::display_is_identity(&seq.settings.color) {
         colorman::to_display(canvas.get(), &seq.settings.color);
@@ -343,7 +365,18 @@ fn is_adjustment(project: &Project, item: &TrackItem) -> bool {
 /// An adjustment layer as a layer over `below` (the composite of the tracks under it): `below`
 /// with the layer's effects, faded by its opacity and opacity masks and limited to its
 /// (Motion-transformed) frame, and the blend mode it mixes with.
-fn adjustment_layer(project: &Project, seq: &Sequence, item: &TrackItem, t: Tick, opts: RenderOptions, tc: &str, below: &Image) -> (Image, Blend) {
+/// With `display` (Composite in Linear Color off) its Opacity and masks weigh in code values.
+#[allow(clippy::too_many_arguments)]
+fn adjustment_layer(
+    project: &Project,
+    seq: &Sequence,
+    item: &TrackItem,
+    t: Tick,
+    opts: RenderOptions,
+    tc: &str,
+    below: &Image,
+    display: bool,
+) -> (Image, Blend) {
     let (w, h) = (below.w, below.h);
     let mt = item.effect_time_at(t);
     let mut adj = below.clone();
@@ -384,7 +417,11 @@ fn adjustment_layer(project: &Project, seq: &Sequence, item: &TrackItem, t: Tick
     if bl == Blend::Normal {
         // The adjusted picture replaces the original instead of being drawn over it: what
         // Transform or Basic 3D leave empty shows nothing of the untransformed picture (#1524).
-        mask::mix(&mut adj, below, &cov);
+        if display {
+            blend::mix_display(&mut adj, below, &cov);
+        } else {
+            mask::mix(&mut adj, below, &cov);
+        }
     } else {
         mask::scale_by(&mut adj, &cov);
     }
@@ -898,3 +935,7 @@ mod region_tests;
 #[cfg(test)]
 #[path = "par_tests.rs"]
 mod par_tests;
+
+#[cfg(test)]
+#[path = "display_compositing_tests.rs"]
+mod display_compositing_tests;

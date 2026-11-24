@@ -29,10 +29,22 @@ pub struct SequenceSettings {
     /// Auto Tone Map Media.
     #[serde(default = "default_color_pipeline")]
     pub color: filmcraft_color::ColorPipeline,
+    /// Composite in Linear Color. On, layers, Opacity, blend modes and transitions mix in linear
+    /// light. Off, they mix display-encoded values, as Premiere does with the setting off (a 50 %
+    /// black layer over white is 128, not 188; a dissolve's midpoint is the average of the two
+    /// pictures' code values). Only a Rec. 709 SDR sequence can turn it off
+    /// ([`SequenceSettings::display_compositing`]). Projects saved before the setting existed
+    /// composite in linear light, as they did; `file.newSequence` makes sequences with it off.
+    #[serde(default = "default_linear_compositing")]
+    pub linear_compositing: bool,
 }
 
 fn default_color_pipeline() -> filmcraft_color::ColorPipeline {
     filmcraft_color::ColorPipeline::REC709
+}
+
+fn default_linear_compositing() -> bool {
+    true
 }
 
 impl Default for SequenceSettings {
@@ -52,6 +64,7 @@ impl Default for SequenceSettings {
             max_render_quality: false,
             working_space: "Rec. 709".into(),
             color: filmcraft_color::ColorPipeline::REC709,
+            linear_compositing: true,
         }
     }
 }
@@ -116,6 +129,13 @@ pub fn conformed_size(size: (u32, u32), par: (u32, u32), frame_par: (u32, u32)) 
 }
 
 impl SequenceSettings {
+    /// Whether layers, Opacity, blend modes and transitions mix display-encoded values (Composite
+    /// in Linear Color off on a Rec. 709 SDR sequence) instead of linear light. HDR and wide-gamut
+    /// working spaces always composite in linear light.
+    pub fn display_compositing(&self) -> bool {
+        !self.linear_compositing && self.color.is_plain()
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         validate_frame_size(self.width, self.height)?;
         if self.frame_rate.num <= 0
