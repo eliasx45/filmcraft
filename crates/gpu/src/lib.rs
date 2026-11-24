@@ -74,11 +74,20 @@ pub struct GpuCompositor {
     /// Blend modes that read the destination: `fs_blend`, no fixed-function blending.
     blend_pipeline: wgpu::RenderPipeline,
     final_pipeline: wgpu::RenderPipeline,
+    /// [`Self::final_pipeline`] for an accumulator of display-encoded code values.
+    final_display_pipeline: wgpu::RenderPipeline,
     layer_bgl: wgpu::BindGroupLayout,
     blend_bgl: wgpu::BindGroupLayout,
     final_bgl: wgpu::BindGroupLayout,
     export_pipeline: wgpu::RenderPipeline,
+    /// [`Self::export_pipeline`] for an accumulator of display-encoded code values.
+    export_display_pipeline: wgpu::RenderPipeline,
     export_bgl: wgpu::BindGroupLayout,
+    /// The frame being composited is a [`FramePlan::Display`] one (Composite in Linear Color off):
+    /// layers write premultiplied code values into the accumulator, so fixed-function "over" and
+    /// the blend modes mix code values; the resolve, the export encode and the float read-back turn
+    /// them into the CPU reference's output (`filmcraft_render::blend::display_over_black`).
+    display: bool,
     srgb_lut_buf: wgpu::Buffer,
     accum: Option<(wgpu::Texture, wgpu::TextureView, (u32, u32))>,
     /// Copy of the accumulator under a blend-mode layer (allocated on first use).
@@ -267,6 +276,7 @@ pub fn prepare_frame(f: &VideoFrame) -> Option<Prepared> {
 pub fn prepare(plan: &FramePlan) -> PreparedPlan {
     match plan {
         FramePlan::Layers { layers, .. } => prepare_layers(layers),
+        FramePlan::Display(inner) => prepare(inner),
         FramePlan::Image(img) => PreparedPlan { image: Some(Prepared { planes: vec![f32_to_f16_bytes(&img.px)] }), ..Default::default() },
         FramePlan::Composite { steps, .. } => PreparedPlan {
             children: steps
@@ -319,6 +329,21 @@ fn srgb_lut_channel(v: f32) -> f32 {
 fn fs_export(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let c = textureLoad(accum, vec2<i32>(pos.xy), 0).rgb;
     return vec4(srgb_lut_channel(c.r), srgb_lut_channel(c.g), srgb_lut_channel(c.b), 1.0);
+}
+
+fn srgb_to_linear1(v: f32) -> f32 {
+    if v <= 0.04045 {
+        return v / 12.92;
+    }
+    return pow((v + 0.055) / 1.055, 2.4);
+}
+
+// Composite in Linear Color off: premultiplied code values, decoded as the CPU stores them
+// (`blend::display_over_black`), then encoded through the same table as `fs_export`.
+@fragment
+fn fs_export_display(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = textureLoad(accum, vec2<i32>(pos.xy), 0).rgb;
+    return vec4(srgb_lut_channel(srgb_to_linear1(c.r)), srgb_lut_channel(srgb_to_linear1(c.g)), srgb_lut_channel(srgb_to_linear1(c.b)), 1.0);
 }
 ";
 
@@ -448,27 +473,47 @@ impl GpuCompositor {
             multiview_mask: None,
             cache: None,
         });
-        let epl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("export-resolve"),
-            bind_group_layouts: &[Some(&export_bgl)],
-            immediate_size: 0,
-        });
-        let export_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("export-resolve"),
-            layout: Some(&epl),
-            vertex: wgpu::VertexState { module: &export_shader, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
+        let final_display_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("final-display"),
+            layout: Some(&fpl),
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
-                module: &export_shader,
-                entry_point: Some("fs_export"),
+                module: &shader,
+                entry_point: Some("fs_full_display"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState { format: OUTPUT_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
             }),
             multiview_mask: None,
             cache: None,
         });
+        let epl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("export-resolve"),
+            bind_group_layouts: &[Some(&export_bgl)],
+            immediate_size: 0,
+        });
+        let export_resolve = |entry: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("export-resolve"),
+                layout: Some(&epl),
+                vertex: wgpu::VertexState { module: &export_shader, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &export_shader,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format: OUTPUT_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let export_pipeline = export_resolve("fs_export");
+        let export_display_pipeline = export_resolve("fs_export_display");
         let dummy_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("dummy"),
             size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
@@ -503,11 +548,14 @@ impl GpuCompositor {
             layer_pipeline,
             blend_pipeline,
             final_pipeline,
+            final_display_pipeline,
             layer_bgl,
             blend_bgl,
             final_bgl,
             export_pipeline,
+            export_display_pipeline,
             export_bgl,
+            display: false,
             srgb_lut_buf,
             accum: None,
             backdrop: None,
@@ -796,7 +844,7 @@ impl GpuCompositor {
         ];
         let mut u = [0.0; UNIFORM_FLOATS];
         u[..28].copy_from_slice(&base);
-        u[28..].copy_from_slice(&q);
+        u[28..52].copy_from_slice(&q);
         u
     }
 
@@ -820,12 +868,19 @@ impl GpuCompositor {
     /// [`composite`](Self::composite) with texel conversions already done by [`prepare`] (the
     /// result is identical; only the upload work on this thread differs).
     pub fn composite_prepared(&mut self, plan: &FramePlan, prep: Option<&PreparedPlan>) -> (wgpu::TextureView, (u32, u32)) {
+        self.display = false;
         self.render_plan(plan, prep, true, true)
     }
 
     fn render_plan(&mut self, plan: &FramePlan, prep: Option<&PreparedPlan>, clear: bool, resolve: bool) -> (wgpu::TextureView, (u32, u32)) {
         let owned;
         let (w, h, layers): (u32, u32, &[PlanLayer]) = match plan {
+            // Composite in Linear Color off: the whole frame mixes code values (an image is
+            // already the finished picture)
+            FramePlan::Display(inner) => {
+                self.display = !matches!(inner.as_ref(), FramePlan::Image(_));
+                return self.render_plan(inner, prep, clear, resolve);
+            }
             FramePlan::Layers { width, height, layers } => (*width as u32, *height as u32, layers.as_slice()),
             FramePlan::Image(img) => {
                 let frame = match prep.and_then(|p| p.image.as_ref()) {
@@ -950,6 +1005,10 @@ impl GpuCompositor {
                 }
             };
             jobs.push(job);
+            let mut u = u;
+            if self.display {
+                u[U_CODED_OUT] = 1.0;
+            }
             let buf = self.uniform_buffer(&u);
             let mut entries = vec![
                 wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
@@ -1036,7 +1095,7 @@ impl GpuCompositor {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.final_pipeline);
+            pass.set_pipeline(if self.display { &self.final_display_pipeline } else { &self.final_pipeline });
             pass.set_bind_group(0, &final_bg, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -1054,7 +1113,11 @@ impl GpuCompositor {
     ) -> (wgpu::TextureView, (u32, u32)) {
         let cpu = |c: &mut Self| {
             let plan = FramePlan::Composite { width, height, steps: steps.to_vec() };
-            c.render_plan(&FramePlan::Image(filmcraft_render::plan::execute_cpu(&plan)), None, true, resolve)
+            let plan = if c.display { FramePlan::Display(Box::new(plan)) } else { plan };
+            let img = filmcraft_render::plan::execute_cpu(&plan);
+            // the finished picture, drawn as it is
+            c.display = false;
+            c.render_plan(&FramePlan::Image(img), None, true, resolve)
         };
         if steps.iter().any(|s| matches!(s, PlanStep::Transition { effect, .. } if effect.effect != "push")) {
             self.cpu_transitions += 1;
@@ -1142,6 +1205,10 @@ impl GpuCompositor {
         let mut su = Self::uniforms(&rgba, &identity, 1.0, Blend::Normal, (w, h));
         // (the effect source draw's integer decimation: the canvas is the working image)
         su[26] = 1.0;
+        // a canvas of code values is decoded to linear light for the effects, which run there
+        if self.display {
+            su[U_CODED_IN] = 1.0;
+        }
         let sbuf = self.uniform_buffer(&su);
         let sbg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("adjust-source"),
@@ -1156,7 +1223,11 @@ impl GpuCompositor {
         });
         let lfx = filmcraft_render::plan::LayerFx { size: (w, h), decimation: 1, turns: 0, ops: ops.to_vec() };
         let job = self.fx.as_mut()?.job(&self.device, &self.queue, &lfx, sbg, &self.dummy)?;
-        let buf = self.uniform_buffer(&Self::uniforms(&rgba, &identity, 1.0, Blend::Normal, (w, h)));
+        let mut ru = Self::uniforms(&rgba, &identity, 1.0, Blend::Normal, (w, h));
+        if self.display {
+            ru[U_CODED_OUT] = 1.0;
+        }
+        let buf = self.uniform_buffer(&ru);
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("adjust-result"),
             layout: &self.layer_bgl,
@@ -1187,6 +1258,7 @@ impl GpuCompositor {
     /// None on a failed read-back.
     pub fn render_export_prepared(&mut self, plan: &FramePlan, prep: Option<&PreparedPlan>) -> Option<(u32, u32, Vec<f32>)> {
         let t = std::time::Instant::now();
+        self.display = false;
         self.render_plan(plan, prep, true, false);
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("filmcraft-composite-export") });
         let size = self.copy_accumulator(&mut enc)?;
@@ -1331,6 +1403,15 @@ impl GpuCompositor {
         if !converted {
             return None;
         }
+        if self.display {
+            // premultiplied code values → the CPU's output (`blend::display_over_black`): each
+            // channel's linear value, the alpha kept
+            out.par_chunks_mut(4).for_each(|p| {
+                for v in p.iter_mut().take(3) {
+                    *v = filmcraft_color::srgb_to_linear(*v);
+                }
+            });
+        }
         buf.unmap();
         self.accum_readback_buf = Some((buf, capacity));
         export_renderer::timing::add_convert(t.elapsed());
@@ -1348,6 +1429,7 @@ impl GpuCompositor {
     /// [`render_export_prepared`]: Self::render_export_prepared
     pub fn render_export_rgba8_prepared(&mut self, plan: &FramePlan, prep: Option<&PreparedPlan>) -> Option<(u32, u32, Vec<u8>)> {
         let t = std::time::Instant::now();
+        self.display = false;
         self.render_plan(plan, prep, true, false);
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("filmcraft-composite-export-rgba8") });
         self.resolve_export_rgba8(&mut enc)?;
@@ -1383,7 +1465,7 @@ impl GpuCompositor {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(&self.export_pipeline);
+        pass.set_pipeline(if self.display { &self.export_display_pipeline } else { &self.export_pipeline });
         pass.set_bind_group(0, &bg, &[]);
         pass.draw(0..3, 0..1);
         Some(())
@@ -1573,7 +1655,11 @@ struct SrcInfo {
 }
 
 /// Floats in a layer's uniform block (`U` in `composite.wgsl`: 13 vec4).
-const UNIFORM_FLOATS: usize = 52;
+const UNIFORM_FLOATS: usize = 56;
+/// `p4.x` of the layer uniforms: write the layer as display-encoded code values.
+const U_CODED_OUT: usize = 52;
+/// `p4.y`: the RGBA source holds display-encoded code values (decoded to linear when sampled).
+const U_CODED_IN: usize = 53;
 
 /// Poll a future once: wgpu's native error scopes resolve immediately. `None` if it is still
 /// pending (then the caller assumes the worst).
@@ -1624,6 +1710,8 @@ fn quad_bounds(l: &PlanLayer, w: u32, h: u32) -> Option<(u32, u32, u32, u32)> {
 
 #[cfg(test)]
 mod blend_tests;
+#[cfg(test)]
+mod display_tests;
 #[cfg(test)]
 mod fx_tests;
 #[cfg(test)]

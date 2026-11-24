@@ -22,6 +22,11 @@ struct U {
     q3: vec4<f32>,   // gamut matrix row 1, tone-mapping source peak cd/m²
     q4: vec4<f32>,   // gamut matrix row 2, tone-mapping target peak cd/m²
     q5: vec4<f32>,   // desaturation luma weights, desaturation on
+    // Composite in Linear Color off (`FramePlan::Display`): x writes the layer as premultiplied
+    // display-encoded code values (the accumulator then holds code values and fixed-function
+    // "over" mixes them, as Premiere does with the setting off); y reads an RGBA source that holds
+    // such code values (the accumulator under an adjustment layer) back as linear light.
+    p4: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: U;
@@ -177,7 +182,11 @@ fn sample(p: vec2<f32>) -> vec4<f32> {
         return vec4(c.rgb * c.a, c.a);
     }
     if kind == 1u {
-        return load4(tex0, p);
+        let c = load4(tex0, p);
+        if u.p4.y > 0.5 && c.a > 0.0 {
+            return vec4(srgb_to_linear(c.rgb / c.a) * c.a, c.a);
+        }
+        return c;
     }
     let cs = u.p2.z;
     let yc = load4(tex0, p).r * cs;
@@ -248,13 +257,23 @@ fn hash2(x: u32, y: u32) -> f32 {
 @fragment
 fn fs(in: VOut) -> @location(0) vec4<f32> {
     let c = layer_color(in.sp);
+    let coded = u.p4.x > 0.5;
     if u32(u.p3.x) == 1u {
         // Dissolve: keep the pixel with probability alpha, then draw it opaque.
         let sa = c.a;
         if hash2(u32(in.pos.x), u32(in.pos.y)) >= sa {
             discard;
         }
+        if coded {
+            return vec4(linear_to_srgb(c.rgb / sa), 1.0);
+        }
         return vec4(c.rgb / sa, 1.0);
+    }
+    if coded {
+        if c.a <= 0.0 {
+            return vec4(0.0);
+        }
+        return vec4(linear_to_srgb(c.rgb / c.a) * c.a, c.a);
     }
     return c;
 }
@@ -392,10 +411,19 @@ fn fs_blend(in: VOut) -> @location(0) vec4<f32> {
     }
     let d = textureLoad(backdrop, vec2<i32>(in.pos.xy), 0);
     let da = d.a;
+    let cs = linear_to_srgb(sp.rgb / sa);
+    if u.p4.x > 0.5 {
+        // code values throughout (the backdrop holds them): the W3C mix in that space
+        if da <= 0.0 {
+            return vec4(cs * sa, sa) + d * (1.0 - sa);
+        }
+        let cbd = d.rgb / da;
+        let bl = clamp(blend_rgb(u32(u.p3.x), cbd, cs), vec3(0.0), vec3(1.0));
+        return vec4(cs * sa * (1.0 - da) + d.rgb * (1.0 - sa) + sa * da * bl, sa + da - sa * da);
+    }
     if da <= 0.0 {
         return sp + d * (1.0 - sa);
     }
-    let cs = linear_to_srgb(sp.rgb / sa);
     let cb = linear_to_srgb(d.rgb / da);
     let mixed = srgb_to_linear(clamp(blend_rgb(u32(u.p3.x), cb, cs), vec3(0.0), vec3(1.0)));
     return vec4(sp.rgb * (1.0 - da) + d.rgb * (1.0 - sa) + sa * da * mixed, sa + da - sa * da);
@@ -410,6 +438,13 @@ fn vs_full(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
     let x = f32((vi << 1u) & 2u) * 2.0 - 1.0;
     let y = f32(vi & 2u) * 2.0 - 1.0;
     return vec4(x, y, 0.0, 1.0);
+}
+
+// Composite in Linear Color off: the accumulator holds premultiplied code values, which over
+// black are the output as they are.
+@fragment
+fn fs_full_display(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return vec4(clamp(textureLoad(accum, vec2<i32>(pos.xy), 0).rgb, vec3(0.0), vec3(1.0)), 1.0);
 }
 
 @fragment
