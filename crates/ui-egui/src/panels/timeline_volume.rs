@@ -84,6 +84,25 @@ fn keys(it: &TrackItem, body: Rect) -> Vec<(Tick, Pos2)> {
     p.keyframes.iter().map(|k| (k.time, pos2(x_of(it, body, timeline_time(it, k.time)), y_of(body, k.value.as_f64().unwrap_or(0.0))))).collect()
 }
 
+/// Closest two keyframe markers are drawn and offered to the pointer, in points.
+const KEY_MIN_GAP: f32 = 4.0;
+
+/// Whether keyframe `i` of `ks` gets a marker: keys closer than [`KEY_MIN_GAP`] to the last one
+/// shown (a ride baked one key per frame, seen zoomed out) would only draw over each other, and
+/// each marker is a widget every frame (#C4). Zoom in to reach each of them.
+fn shown_keys(ks: &[(Tick, Pos2)]) -> Vec<bool> {
+    let mut last = f32::NEG_INFINITY;
+    ks.iter()
+        .map(|(_, c)| {
+            let show = c.x - last >= KEY_MIN_GAP;
+            if show {
+                last = c.x;
+            }
+            show
+        })
+        .collect()
+}
+
 /// Draw the line over an audio clip drawn at `body`: white with a dark shadow.
 pub fn paint(p: &egui::Painter, body: Rect, it: &TrackItem) {
     let vis = p.clip_rect().intersect(body);
@@ -94,8 +113,9 @@ pub fn paint(p: &egui::Painter, body: Rect, it: &TrackItem) {
     let pts = line(it, body, vis.min.x, vis.max.x);
     p.add(egui::Shape::line(pts.iter().map(|q| *q + vec2(0.0, 1.0)).collect(), Stroke::new(1.0, Color32::BLACK)));
     p.add(egui::Shape::line(pts, Stroke::new(1.0, Color32::WHITE)));
-    for (_, c) in keys(it, body).into_iter().filter(|(_, c)| vis.expand(6.0).contains(*c)) {
-        icons::paint(&p, Rect::from_center_size(c, vec2(9.0, 9.0)), Icon::Keyframe, KEY_COL);
+    let ks = keys(it, body);
+    for ((_, c), _) in ks.iter().zip(shown_keys(&ks)).filter(|((_, c), shown)| *shown && vis.expand(6.0).contains(*c)) {
+        icons::paint(&p, Rect::from_center_size(*c, vec2(9.0, 9.0)), Icon::Keyframe, KEY_COL);
     }
 }
 
@@ -252,8 +272,10 @@ pub fn interact(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence, layou
                 app.auto.add(&format!("timeline.clip.{}.volume", it.id.0), Rect::from_center_size(c, vec2(12.0, 8.0)), "Volume");
             }
             let ks = keys(it, body);
+            let shown = shown_keys(&ks);
             for (i, &(time, c)) in ks.iter().enumerate() {
-                if !vis.expand2(vec2(5.0, 0.0)).contains(c) {
+                let dragged = held.is_some_and(|h| h.clip == it.id && h.index == i);
+                if !vis.expand2(vec2(5.0, 0.0)).contains(c) || !(shown.get(i).copied().unwrap_or(true) || dragged) {
                     continue;
                 }
                 let kr = Rect::from_center_size(c, vec2(11.0, 11.0));
@@ -366,6 +388,20 @@ mod tests {
                 assert!((timeline_time(&it, m).0 - t).abs() <= 1, "speed {speed} reverse {reverse}: {t}");
             }
         }
+    }
+
+    /// A ride baked one key per frame, zoomed out until its keys are a point apart, shows markers
+    /// spaced enough to tell apart (#C4); keys far apart all keep theirs.
+    #[test]
+    fn keyframes_closer_than_a_marker_share_one() {
+        let at = |xs: &[f32]| xs.iter().map(|x| (Tick(0), pos2(*x, 10.0))).collect::<Vec<_>>();
+        let dense = at(&(0..240).map(|i| i as f32).collect::<Vec<_>>());
+        let shown = shown_keys(&dense);
+        let xs: Vec<f32> = dense.iter().zip(&shown).filter(|(_, s)| **s).map(|((_, c), _)| c.x).collect();
+        assert!(shown[0] && xs.len() < dense.len() / 2, "{} of {}", xs.len(), dense.len());
+        assert!(xs.windows(2).all(|w| w[1] - w[0] >= KEY_MIN_GAP));
+        let sparse = at(&[0.0, 20.0, 40.0, 41.0, 80.0]);
+        assert_eq!(shown_keys(&sparse), [true, true, true, false, true]);
     }
 
     #[test]
