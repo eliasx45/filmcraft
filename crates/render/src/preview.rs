@@ -44,7 +44,7 @@ use filmcraft_time::{FrameRate, Tick};
 use serde::Serialize;
 
 /// Bump when the hash layout or the preview format changes (invalidates every preview).
-pub const HASH_VERSION: &str = "filmcraft-preview-v1";
+pub const HASH_VERSION: &str = "filmcraft-preview-v2";
 
 /// Multiple of the frame duration a frame may take before a segment is marked red. Playback
 /// renders ahead on several worker threads (2–6), so a frame can take somewhat longer than its
@@ -145,6 +145,10 @@ pub fn video_segments(project: &Project, seq_id: ItemId) -> Vec<Segment> {
     }
     cuts.sort_unstable();
     cuts.dedup();
+    let mut base = Fnv128::new();
+    base.json(&HASH_VERSION);
+    base.json(&seq.settings);
+    let mut clips_seen = ClipDigests::new(project, TrackKind::Video);
     let mut out = Vec::new();
     for w in cuts.windows(2) {
         let (fa, fb) = (w[0], w[1]);
@@ -156,9 +160,7 @@ pub fn video_segments(project: &Project, seq_id: ItemId) -> Vec<Segment> {
         if layers.is_empty() {
             continue;
         }
-        let mut h = Fnv128::new();
-        h.json(&HASH_VERSION);
-        h.json(&seq.settings);
+        let mut h = Fnv128(base.0);
         h.json(&(fb - fa));
         let mut clips = Vec::new();
         let mut absolute = false;
@@ -166,7 +168,7 @@ pub fn video_segments(project: &Project, seq_id: ItemId) -> Vec<Segment> {
             match l {
                 Layer::Item(ti, it) => {
                     h.json(&("item", ti));
-                    hash_item(&mut h, project, it, t, TrackKind::Video, 0);
+                    clips_seen.add(&mut h, it, t);
                     absolute |= prints_time(it);
                     clips.push(it.id);
                 }
@@ -180,7 +182,7 @@ pub fn video_segments(project: &Project, seq_id: ItemId) -> Vec<Segment> {
                     for side in [a, b] {
                         match side {
                             Some(it) => {
-                                hash_item(&mut h, project, it, t, TrackKind::Video, 0);
+                                clips_seen.add(&mut h, it, t);
                                 absolute |= prints_time(it);
                                 clips.push(it.id);
                             }
@@ -253,6 +255,7 @@ pub fn audio_segments(project: &Project, seq_id: ItemId) -> Vec<AudioSegment> {
     }
     // submixes (routing, inserts, automation) affect every segment
     global.json(&seq.submix_tracks);
+    let mut clips_seen = ClipDigests::new(project, TrackKind::Audio);
     let mut out = Vec::new();
     for w in cuts.windows(2) {
         let (a, b) = (w[0], w[1]);
@@ -277,7 +280,7 @@ pub fn audio_segments(project: &Project, seq_id: ItemId) -> Vec<AudioSegment> {
                 for side in [x.from, x.to] {
                     match side.and_then(|id| tr.item(id)).filter(|i| i.enabled) {
                         Some(it) => {
-                            hash_item(&mut h, project, it, t, TrackKind::Audio, 0);
+                            clips_seen.add(&mut h, it, t);
                             heard = true;
                         }
                         None => h.json(&"none"),
@@ -285,7 +288,7 @@ pub fn audio_segments(project: &Project, seq_id: ItemId) -> Vec<AudioSegment> {
                 }
             } else if let Some(it) = tr.item_at(t).filter(|i| i.enabled) {
                 h.json(&("item", ti));
-                hash_item(&mut h, project, it, t, TrackKind::Audio, 0);
+                clips_seen.add(&mut h, it, t);
                 heard = true;
             }
         }
@@ -294,6 +297,32 @@ pub fn audio_segments(project: &Project, seq_id: ItemId) -> Vec<AudioSegment> {
         }
     }
     out
+}
+
+/// The hashes of the clips one segmentation pass meets: each clip and its source are serialized
+/// once, then folded into every segment it spans with its start relative to that segment. Hashing
+/// them again for each segment made the render bar of a long, many-layered sequence cost seconds
+/// after every edit (#C4).
+struct ClipDigests<'a> {
+    project: &'a Project,
+    kind: TrackKind,
+    memo: std::collections::HashMap<filmcraft_project::ClipId, u128>,
+}
+
+impl<'a> ClipDigests<'a> {
+    fn new(project: &'a Project, kind: TrackKind) -> Self {
+        Self { project, kind, memo: std::collections::HashMap::new() }
+    }
+    /// Fold clip `it` as seen from a segment starting at `origin` into `h`.
+    fn add(&mut self, h: &mut Fnv128, it: &TrackItem, origin: Tick) {
+        let (project, kind) = (self.project, self.kind);
+        let digest = *self.memo.entry(it.id).or_insert_with(|| {
+            let mut c = Fnv128::new();
+            hash_item(&mut c, project, it, it.start, kind, 0);
+            c.0
+        });
+        h.json(&(format!("{digest:032x}"), it.start.0.saturating_sub(origin.0)));
+    }
 }
 
 fn prints_time(it: &TrackItem) -> bool {
