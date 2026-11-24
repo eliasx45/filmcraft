@@ -20,6 +20,7 @@
 //! | `projectPanel.*` | Project panel: List / Icon / Toggle View, Hover Scrub, thumbnail size, Move / Extend Selection | (Project) |
 //! | `textPanel.*` | Text panel transcript: word / line / segment navigation and selection, Delete, Ripple Delete, Show Program Transcript | (Text) |
 //! | `mixer.showHideTracks` / `mixer.meterInputOnly` | Audio Track Mixer: Show/Hide Tracks / Meter Input(s) Only | Cmd+Alt+T / Ctrl+Shift+I (Audio Track Mixer) |
+//! | `effectControls.filterKeyframed` | Effect Controls: Show Only Keyframed Properties (fork) | (Shift+F9 in the Elias preset) |
 //! | `graphics.beginTextEditing` | Begin Text Editing for a Graphic Layer | Cmd+Alt+' |
 //! | `help.filmcraftHelp` | Help (Premiere Help…) | F1 |
 //! | `app.quit` | Quit | Cmd+Q |
@@ -137,6 +138,8 @@ pub const COMMANDS: &[UiCommand] = &[
     uic!("effectControls.graphZoomIn", "Zoom In Keyframes and Graphs", [], None),
     uic!("effectControls.graphZoomOut", "Zoom Out Keyframes and Graphs", [], None),
     uic!("effectControls.graphZoomToFit", "Zoom Keyframes and Graphs to Fit", [], None),
+    // Effect Controls ▸ Show Only Keyframed Properties (fork; Premiere's filter, ⇧F9 for Elias)
+    uic!("effectControls.filterKeyframed", "Show Only Keyframed Properties", [], None),
     uic!("help.filmcraftHelp", "FilmCraft Help…", ["Help"], Some("F1")),
     uic!("app.quit", "Quit FilmCraft", [], Some("Cmd+Q")),
 ];
@@ -238,6 +241,10 @@ pub fn route(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, params: &Val
         "mixer.meterInputOnly" => crate::panels::mixer::set_meter_input_only(app, params),
         "graphics.beginTextEditing" => begin_text_editing(app),
         _ if id.starts_with("effectControls.graphZoom") => crate::panels::effect_controls::zoom::command(app, id, params),
+        "effectControls.filterKeyframed" => {
+            app.ui.ec_keyframed_only = params.get("enabled").and_then(Value::as_bool).unwrap_or(!app.ui.ec_keyframed_only);
+            Ok(json!({"keyframedOnly": app.ui.ec_keyframed_only}))
+        }
         "help.filmcraftHelp" => {
             crate::links::open(app, ctx, HELP_URL);
             Ok(json!({"url": HELP_URL}))

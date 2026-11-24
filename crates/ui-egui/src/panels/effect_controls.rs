@@ -280,9 +280,15 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             let mut order: Vec<usize> = (0..it.effects.len()).collect();
             order.sort_by_key(|i| !it.effects[*i].def().is_some_and(|d| d.intrinsic));
             let mut after_fixed = false;
+            // Show Only Keyframed Properties (⇧F9 for Elias): only the effects with keyframes, and
+            // in them only the animated properties and masks
+            let keyframed_only = app.ui.ec_keyframed_only;
             for idx in order {
                 let e = &it.effects[idx];
                 let Some(def) = e.def() else { continue };
+                if keyframed_only && !e.is_animated() {
+                    continue;
+                }
                 // the first effect added from the library after the fixed ones gets a line on top
                 // (#2328); drawn on its edge, so no row moves
                 let first_added = if def.intrinsic {
@@ -365,6 +371,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     custom_setup_row(app, bui, body, &lane, clip, idx, &e.effect);
                 }
                 for pd in &def.params {
+                    if keyframed_only && !e.params.get(pd.id).is_some_and(|p| p.is_animated()) {
+                        continue;
+                    }
                     let mut rows = |bui: &mut egui::Ui| {
                         param_row(app, bui, body, clip, idx, e, None, pd, mt_now, &mut actions, &lane, &lx, it, &mut keys);
                         if app.ui.expanded_fx.contains(&graph_key(clip, idx, pd.id))
@@ -384,7 +393,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                         rows(bui);
                     }
                 }
-                if crate::panels::masks::maskable(e) {
+                if crate::panels::masks::maskable(e) && (!keyframed_only || e.masks.iter().any(|m| m.is_animated())) {
                     crate::panels::masks::effect_rows(app, bui, body, clip, idx, e, mt_now, &mut actions, &lane, &lx, it, &mut keys);
                 }
             }
@@ -430,7 +439,13 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     // footer timecode
     let tc = filmcraft_time::format_time(ph, seq.settings.frame_rate, seq.settings.drop_frame, filmcraft_time::TimeDisplay::Timecode, 48000);
-    ui.painter().text(pos2(rect.min.x + 10.0, rect.max.y - 13.0), Align2::LEFT_CENTER, tc, Tokens::mono(13.0), t.timecode);
+    let tc_rect = ui.painter().text(pos2(rect.min.x + 10.0, rect.max.y - 13.0), Align2::LEFT_CENTER, tc, Tokens::mono(13.0), t.timecode);
+    // rows are hidden: say so beside the timecode, as Premiere marks its filtered panel
+    if app.ui.ec_keyframed_only {
+        let note = tl!("Keyframed properties only");
+        let r = ui.painter().text(pos2(tc_rect.max.x + 12.0, rect.max.y - 13.0), Align2::LEFT_CENTER, note, Tokens::ui(11.0), t.accent);
+        app.auto.add("effectControls.filterKeyframed", r, note);
+    }
     keys.finish(app, ui);
     run(app, ui.ctx(), actions);
 }

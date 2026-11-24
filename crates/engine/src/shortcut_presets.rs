@@ -751,6 +751,8 @@ pub const ELIAS: &[Entry] = &[
     // Timeline: Set Work Area Bar In / Out (⌥^ / ⌥$)
     ("sequence.setWorkAreaIn", "Physical+Alt+[", "Timeline"),
     ("sequence.setWorkAreaOut", "Physical+Alt+]", "Timeline"),
+    // Effect Controls ▸ Show Only Keyframed Properties (⇧F9)
+    ("effectControls.filterKeyframed", "Shift+F9", ""),
     // Window ▸ Workspaces: Workspace 1–9 (⌥⇧& ⌥⇧é ⌥⇧" ⌥⇧' ⌥⇧( ⌥⇧§ ⌥⇧è ⌥⇧! ⌥⇧ç)
     ("window.workspace.slot1", "Physical+Alt+Shift+1", ""),
     ("window.workspace.slot2", "Physical+Alt+Shift+2", ""),
