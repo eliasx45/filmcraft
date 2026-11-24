@@ -196,6 +196,8 @@ impl Backend {
     }
 
     async fn exec(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
+        // relative file paths are the caller's working directory's, never stored as given
+        filmcraft_automation::paths::absolute_file_params(id, &mut params);
         match self {
             // this process exits after the command, so a background export would never be written:
             // long commands wait unless the caller says otherwise (#2342)

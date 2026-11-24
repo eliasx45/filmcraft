@@ -302,6 +302,11 @@ literal `$`), so one script can use the ids its own commands hand out:
 
 A name no earlier line defined, or a path that is not in its result, fails that line.
 
+Relative file paths (`path`, `paths`, `dir`, `destination`, `executable`, and `folder` / `from` /
+`to` of `media.search` and `media.autoRelink`) are the caller's: `exec`, `run` and the MCP server
+resolve them against the working directory before the command runs, in bridge mode too, and `~/`
+is the home folder. A project therefore stores absolute paths and opens from anywhere.
+
 Runs that save over the project they opened take turns, so parallel scripts don't lose edits. Each
 holds an OS lock on `.<name>.lock` next to the project from before it reads the file until it exits;
 the next one says so on stderr, waits, and then edits what the first one saved. A crash releases the

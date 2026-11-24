@@ -265,7 +265,9 @@ impl FilmcraftMcp {
     }
 
     /// Run an engine command on whichever backend.
-    pub async fn run(&self, id: &str, params: Value) -> Result<Value, AutomationError> {
+    pub async fn run(&self, id: &str, mut params: Value) -> Result<Value, AutomationError> {
+        // file paths are the agent's: relative ones are resolved here, not stored as given
+        crate::paths::absolute_file_params(id, &mut params);
         match &*self.backend {
             Backend::Headless(s) => {
                 let s = s.clone();

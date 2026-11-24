@@ -316,6 +316,27 @@ fn run_lines_use_ids_from_earlier_lines() {
     assert_eq!(out.status.code(), Some(1));
 }
 
+/// A script run in its edit folder imports `media/a.wav`; the saved project must find it again
+/// when it is opened from anywhere else (it used to keep the relative path and come back missing).
+#[test]
+fn relative_paths_in_commands_are_the_callers() {
+    let dir = private_dir("fc-cli-rel");
+    std::fs::create_dir_all(dir.join("media")).unwrap();
+    let wav = dir.join("media/a.wav");
+    assert!(cli(&["--demo", "export", wav.to_str().unwrap()]).status.success());
+    let out =
+        crate::filmcraft_command().current_dir(&dir).args(["--save-as", "edit.fcproj", "exec", "file.import", "paths=[\"media/a.wav\"]"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let proj = dir.join("edit.fcproj");
+    assert!(proj.exists(), "--save-as is relative to the caller too");
+    // opened from another folder, the item is still online and stored by its absolute path
+    let st = json_out(&cli(&["--project", proj.to_str().unwrap(), "exec", "media.status"]));
+    let item = st.as_array().unwrap().iter().find(|m| m["name"] == "a.wav").expect("the imported item");
+    assert_eq!(item["status"], "online", "{st}");
+    assert_eq!(item["path"].as_str().map(std::path::Path::new).map(|p| p.is_absolute()), Some(true), "{st}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn export_wav_waits_for_job() {
     let dir = private_dir("fc-cli-x");
