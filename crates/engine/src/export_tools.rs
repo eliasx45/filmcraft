@@ -549,8 +549,10 @@ pub fn spawn_export(s: &mut Session, project: Arc<Project>, seq: ItemId, mut set
         let r = (|| {
             #[cfg(not(target_arch = "wasm32"))]
             let project = crate::linked_compositions::prepare_export(&project, seq, &link_export.0, &link_export.1, link_export.2.as_ref(), &prog)?;
+            // rebuilt for the project with its EffectCraft links prepared; like the one above it
+            // reads its own copies of the files, so the monitors keep their decoders
             #[cfg(not(target_arch = "wasm32"))]
-            let provider = link_export.3.full_res_provider(project.clone(), link_export.2.clone()).recording();
+            let provider = link_export.3.full_res_provider(project.clone(), link_export.2.clone()).own_sources().recording();
             let result = filmcraft_export::export(&project, seq, &settings, &provider, &prog).map_err(|e| e.to_string());
             *offline.lock().unwrap_or_else(|x| x.into_inner()) = provider.offline_used();
             result
