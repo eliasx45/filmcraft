@@ -132,6 +132,17 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     uic!("window.workspace.saveChanges", "Save Changes to this Workspace", ["Window", "Workspaces"], None),
     uic!("window.workspace.saveAs", "Save as New Workspace…", ["Window", "Workspaces"], None),
     uic!("window.workspace.edit", "Edit Workspaces…", ["Window", "Workspaces"], None),
+    // Premiere's Workspace 1–9: the workspace at that place in Window ▸ Workspaces (fork; no
+    // default keys, the Elias Premiere preset puts them on ⌥⇧1…9)
+    uic!("window.workspace.slot1", "Workspace 1", [], None),
+    uic!("window.workspace.slot2", "Workspace 2", [], None),
+    uic!("window.workspace.slot3", "Workspace 3", [], None),
+    uic!("window.workspace.slot4", "Workspace 4", [], None),
+    uic!("window.workspace.slot5", "Workspace 5", [], None),
+    uic!("window.workspace.slot6", "Workspace 6", [], None),
+    uic!("window.workspace.slot7", "Workspace 7", [], None),
+    uic!("window.workspace.slot8", "Workspace 8", [], None),
+    uic!("window.workspace.slot9", "Workspace 9", [], None),
     uic!("tool.selection", "Selection Tool", [], Some("V")),
     uic!("tool.trackSelectForward", "Track Select Forward Tool", [], Some("A")),
     uic!("tool.trackSelectBackward", "Track Select Backward Tool", [], Some("Shift+A")),

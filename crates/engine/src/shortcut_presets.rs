@@ -751,4 +751,14 @@ pub const ELIAS: &[Entry] = &[
     // Timeline: Set Work Area Bar In / Out (⌥^ / ⌥$)
     ("sequence.setWorkAreaIn", "Physical+Alt+[", "Timeline"),
     ("sequence.setWorkAreaOut", "Physical+Alt+]", "Timeline"),
+    // Window ▸ Workspaces: Workspace 1–9 (⌥⇧& ⌥⇧é ⌥⇧" ⌥⇧' ⌥⇧( ⌥⇧§ ⌥⇧è ⌥⇧! ⌥⇧ç)
+    ("window.workspace.slot1", "Physical+Alt+Shift+1", ""),
+    ("window.workspace.slot2", "Physical+Alt+Shift+2", ""),
+    ("window.workspace.slot3", "Physical+Alt+Shift+3", ""),
+    ("window.workspace.slot4", "Physical+Alt+Shift+4", ""),
+    ("window.workspace.slot5", "Physical+Alt+Shift+5", ""),
+    ("window.workspace.slot6", "Physical+Alt+Shift+6", ""),
+    ("window.workspace.slot7", "Physical+Alt+Shift+7", ""),
+    ("window.workspace.slot8", "Physical+Alt+Shift+8", ""),
+    ("window.workspace.slot9", "Physical+Alt+Shift+9", ""),
 ];

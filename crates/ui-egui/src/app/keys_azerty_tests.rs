@@ -219,3 +219,20 @@ fn elias_punctuation_and_digits_are_bound_by_position() {
         }
     }
 }
+
+/// A key position in the preset takes the key from a FilmCraft default on the same key name:
+/// ⌥⇧1…9 are his workspace slots, not also Editing, Assembly… (FilmCraft Default's ⌥⇧1…6).
+#[test]
+fn elias_slots_replace_the_default_workspace_keys() {
+    let mut app = FilmcraftApp::new(filmcraft_engine::Session::default());
+    app.session.shortcuts.load_preset(ELIAS_PRESET).expect("the Elias preset loads");
+    let shortcuts = &app.session.shortcuts;
+    for n in 1..=9 {
+        assert!(!shortcuts.bindings.iter().any(|b| b.keys == format!("Alt+Shift+{n}") && b.panel.is_none()), "⌥⇧{n} is only Workspace {n}");
+        assert_eq!(shortcuts.primary(&format!("window.workspace.slot{n}")), Some(format!("Physical+Alt+Shift+{n}")));
+    }
+    assert_eq!(shortcuts.primary("window.workspace.editing"), None);
+    // FilmCraft Default keeps them
+    let default = FilmcraftApp::new(filmcraft_engine::Session::default());
+    assert_eq!(default.session.shortcuts.primary("window.workspace.editing").as_deref(), Some("Alt+Shift+1"));
+}

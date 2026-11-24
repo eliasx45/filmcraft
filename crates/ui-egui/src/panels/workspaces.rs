@@ -13,14 +13,32 @@ use crate::menus::MenuItem;
 use crate::state::WorkspaceDialog;
 
 /// Command ids under `window.workspace.` that are not workspace names.
-const ACTIONS: [&str; 6] = ["reset", "saveChanges", "saveAs", "edit", "rename", "delete"];
+const ACTIONS: [&str; 7] = ["reset", "saveChanges", "saveAs", "edit", "rename", "delete", "setOrder"];
 
-/// `window.workspace.*`: switch (`window.workspace.<name>`), `reset`, `saveChanges`,
-/// `saveAs {name?}` (no name: open the dialog), `edit`, `rename {from, to}`, `delete {name}`.
+/// `window.workspace.slot1` … `slot9`: the workspace at that place in Window ▸ Workspaces
+/// (Premiere's Workspace 1–9, ⌥⇧1…9).
+pub fn slot_number(key: &str) -> Option<usize> {
+    let n: usize = key.strip_prefix("slot")?.parse().ok()?;
+    (1..=dock::SLOTS).contains(&n).then_some(n)
+}
+
+/// `window.workspace.*`: switch (`window.workspace.<name>`), `slot1`…`slot9` (the workspace at
+/// that place in the menu), `reset`, `saveChanges`, `saveAs {name?}` (no name: open the dialog),
+/// `edit`, `rename {from, to}`, `delete {name}`, `setOrder {names}` (the menu's and the slots' order).
 pub fn route(app: &mut FilmcraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
     let ws = id.strip_prefix("window.workspace.")?;
     let arg = |k: &str| params.get(k).and_then(Value::as_str).map(str::to_string);
+    if let Some(n) = slot_number(ws) {
+        return Some(match dock::slot(&app.workspaces, n) {
+            Some(name) => {
+                app.set_workspace(&name);
+                Ok(json!({"workspace": name, "slot": n}))
+            }
+            None => Err(format!("there is no workspace {n} in Window ▸ Workspaces")),
+        });
+    }
     let r = match ws {
+        "setOrder" => set_order(app, params.get("names")),
         "reset" => {
             let n = app.ui.workspace.clone();
             app.set_workspace(&n);
@@ -40,7 +58,7 @@ pub fn route(app: &mut FilmcraftApp, id: &str, params: &Value) -> Option<Result<
         },
         "edit" => {
             app.ui.workspace_dialog = Some(WorkspaceDialog::Edit { selected: None, name: String::new() });
-            Ok(json!({"dialog": "editWorkspaces", "workspaces": dock::names(&app.workspaces)}))
+            Ok(json!({"dialog": "editWorkspaces", "workspaces": dock::ordered_names(&app.workspaces)}))
         }
         "rename" => rename(app, &arg("from").unwrap_or_default(), &arg("to").unwrap_or_default()),
         "delete" => delete(app, &arg("name").unwrap_or_default()),
@@ -53,6 +71,29 @@ pub fn route(app: &mut FilmcraftApp, id: &str, params: &Value) -> Option<Result<
         },
     };
     Some(r)
+}
+
+/// Set the order of Window ▸ Workspaces (and so of the slots): `names`, each an existing workspace,
+/// first; the others follow alphabetically. An empty list goes back to one alphabetical list.
+fn set_order(app: &mut FilmcraftApp, names: Option<&Value>) -> Result<Value, String> {
+    let list = names.and_then(Value::as_array).ok_or("setOrder needs `names`: a list of workspace names")?;
+    // a list longer than every workspace there is names one twice or one that doesn't exist
+    let known = dock::names(&app.workspaces);
+    if list.len() > known.len() {
+        return Err(format!("{} names for {} workspaces", list.len(), known.len()));
+    }
+    let mut order: Vec<String> = Vec::new();
+    for v in list {
+        let query = v.as_str().ok_or("workspace names are text")?;
+        let name = dock::find(&app.workspaces, query).ok_or_else(|| format!("unknown workspace `{query}`"))?;
+        if !order.contains(&name) {
+            order.push(name);
+        }
+    }
+    let mut next = app.workspaces.clone();
+    next.order = order;
+    app.set_workspaces(next)?;
+    Ok(json!({"order": dock::ordered_names(&app.workspaces)}))
 }
 
 /// Save the current layout as the saved layout of `name`.
@@ -78,7 +119,7 @@ fn new_name(app: &FilmcraftApp, name: &str) -> Result<String, String> {
     if name.is_empty() {
         return Err("the workspace needs a name".into());
     }
-    if ACTIONS.iter().any(|a| a.eq_ignore_ascii_case(&slug(name))) {
+    if ACTIONS.iter().any(|a| a.eq_ignore_ascii_case(&slug(name))) || slot_number(&slug(name)).is_some() {
         return Err(format!("`{name}` can't be used as a workspace name"));
     }
     if let Some(n) = dock::find(&app.workspaces, name) {
@@ -106,6 +147,9 @@ fn rename(app: &mut FilmcraftApp, from: &str, to: &str) -> Result<Value, String>
     for s in next.saved.iter_mut().filter(|s| s.name == from) {
         s.name = to.clone();
     }
+    for o in next.order.iter_mut().filter(|o| *o == from) {
+        *o = to.clone();
+    }
     if let Some(l) = next.last.as_mut().filter(|l| l.name == from) {
         l.name = to.clone();
     }
@@ -124,6 +168,9 @@ fn delete(app: &mut FilmcraftApp, name: &str) -> Result<Value, String> {
     let mut next = app.workspaces.clone();
     let before = next.saved.len();
     next.saved.retain(|s| s.name != name);
+    if !is_builtin(name) {
+        next.order.retain(|o| o != name);
+    }
     // a deleted workspace, or a built-in back to its original, has no remembered layout either
     if next.last.as_ref().is_some_and(|l| l.name == name) {
         next.last = None;
@@ -156,14 +203,17 @@ fn splice(items: &mut Vec<MenuItem>, prefs: &dock::WorkspacePrefs, session: &fil
     let actions: Vec<MenuItem> =
         items.iter().filter(|it| is_ws(it) && it.id.strip_prefix("window.workspace.").is_some_and(|k| ACTIONS.contains(&k))).cloned().collect();
     items.retain(|it| !is_ws(it));
-    let mut sub: Vec<MenuItem> = dock::names(prefs)
+    let mut sub: Vec<MenuItem> = dock::ordered_names(prefs)
         .into_iter()
-        .map(|n| {
+        .enumerate()
+        .map(|(i, n)| {
             let id = format!("window.workspace.{}", slug(&n));
+            // the workspace's own key, else the key of the slot it is in (⌥⇧1…9)
+            let slot = format!("window.workspace.slot{}", i + 1);
             MenuItem {
                 label: tr(&n),
                 path: vec!["Window".into(), "Workspaces".into()],
-                shortcut: session.shortcuts.primary(&id),
+                shortcut: session.shortcuts.primary(&id).or_else(|| (i < dock::SLOTS).then(|| session.shortcuts.primary(&slot)).flatten()),
                 enabled: true,
                 checked: current.map(|c| n == c),
                 id,
@@ -181,7 +231,7 @@ pub fn dialogs(app: &mut FilmcraftApp, ctx: &egui::Context) {
     let mut push = |id: &str, r: &egui::Response, label: &str| elems.push((id.to_string(), r.rect, label.to_string()));
     let mut close = crate::widgets::escape_closes(ctx);
     let mut act: Option<(&str, Value)> = None;
-    let names = dock::names(&app.workspaces);
+    let names = dock::ordered_names(&app.workspaces);
     let changed: Vec<String> = app.workspaces.saved.iter().map(|s| s.name.clone()).collect();
     let (title, shown) = match &d {
         WorkspaceDialog::SaveAs { .. } => ("New Workspace", tl!("New Workspace")),
