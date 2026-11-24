@@ -611,13 +611,32 @@ impl MediaSource for SlateSource {
 /// A file's source whose picture shows the unreadable slate for each frame its decoder reports as
 /// unsupported (H.264 High 4:2:2, a codec without a decoder...), instead of no picture at all,
 /// and marks the item unreadable with the reason, so the monitors and the Project panel say why
-/// (#626). Its sound plays as before.
+/// (#626). A frame that fails to decode twice running (a damaged file, a variant of the codec the
+/// decoder rejects) stays an error, so renders and exports leave that frame out as before rather
+/// than burn the slate in, but it marks the item unreadable too: `media.status`, an export's
+/// `offlineMedia` and `filmcraft-cli`'s exit status then say so, instead of passing a render with
+/// a missing layer as good. Its sound plays as before.
 struct UnsupportedAsSlate {
     inner: SharedSource,
     slate: SlateSource,
     item: ItemId,
     path: String,
     offline: Arc<RwLock<HashMap<ItemId, OfflineStatus>>>,
+}
+
+impl UnsupportedAsSlate {
+    /// Mark the item unreadable because of `why` (the first reason stays).
+    fn mark_unreadable(&self, why: String) {
+        self.offline.write().unwrap_or_else(PoisonError::into_inner).entry(self.item).or_insert_with(|| {
+            log::warn!("media unreadable: {}: {why}", self.path);
+            OfflineStatus { reason: OfflineReason::Unreadable, path: self.path.clone(), error: why }
+        });
+    }
+}
+
+/// A decode failure that counts: not data still on its way (the web build's pending reads).
+fn decode_failed<T>(r: &filmcraft_media::Result<T>) -> bool {
+    matches!(r, Err(MediaError::Decode(_))) && !filmcraft_media::pending::is_set()
 }
 
 impl MediaSource for UnsupportedAsSlate {
@@ -627,20 +646,28 @@ impl MediaSource for UnsupportedAsSlate {
     fn video_frame(&self, req: FrameRequest) -> filmcraft_media::Result<Arc<VideoFrame>> {
         match self.inner.video_frame(req) {
             Err(MediaError::Unsupported(why)) => {
-                self.offline.write().unwrap_or_else(PoisonError::into_inner).entry(self.item).or_insert_with(|| {
-                    log::warn!("media unreadable: {}: {why}", self.path);
-                    OfflineStatus { reason: OfflineReason::Unreadable, path: self.path.clone(), error: why }
-                });
+                self.mark_unreadable(why);
                 self.slate.video_frame(req)
             }
+            // one retry, so a passing hiccup does not mark the file
+            r if decode_failed(&r) => match self.inner.video_frame(req) {
+                Err(MediaError::Decode(why)) if !filmcraft_media::pending::is_set() => {
+                    // the decoders' own messages often say "decode error" already
+                    let said = why.get(..12).is_some_and(|h| h.eq_ignore_ascii_case("decode error"));
+                    self.mark_unreadable(if said { why.clone() } else { format!("decode error: {why}") });
+                    Err(MediaError::Decode(why))
+                }
+                r => r,
+            },
             r => r,
         }
     }
     /// The inner source's unturned frame; an unsupported one goes through [`Self::video_frame`]
-    /// (the slate, upright).
+    /// (the slate, upright), and so does one that fails to decode (retried, then reported).
     fn video_frame_unturned(&self, req: FrameRequest) -> filmcraft_media::Result<(Arc<VideoFrame>, u8)> {
         match self.inner.video_frame_unturned(req) {
             Err(MediaError::Unsupported(_)) => self.video_frame(req).map(|f| (f, 0)),
+            r if decode_failed(&r) => self.video_frame(req).map(|f| (f, 0)),
             r => r,
         }
     }
@@ -962,17 +989,96 @@ mod tests {
         let src = pool.cached(item).unwrap();
         let at = |t| src.video_frame(FrameRequest { time: filmcraft_time::Tick(t), scale: 1.0 });
         assert_eq!(at(0).unwrap().to_rgba8(), vec![7; 16]);
-        assert!(matches!(at(1), Err(MediaError::Decode(_))));
         assert!(pool.offline_status(item).is_none(), "nothing unsupported yet");
         let f = at(2).unwrap();
         assert_eq!((f.width, f.height), (16, 8));
         assert_eq!(f.to_rgba8(), filmcraft_render::offline::slate_rgba8(16, 8, "a.mov", OfflineReason::Unreadable));
         let st = pool.offline_status(item).unwrap();
         assert_eq!((st.reason, st.path.as_str(), st.error.as_str()), (OfflineReason::Unreadable, "/media/cam/a.mov", "H.264: field pictures"));
+        // a damaged frame stays an error (nothing burnt in), and the first reason stays
+        assert!(matches!(at(1), Err(MediaError::Decode(_))));
+        assert_eq!(pool.offline_status(item).unwrap().error, "H.264: field pictures");
         assert_eq!(src.audio(0, 4, 48_000).unwrap().channels.len(), 3);
         // linking the item to another file forgets the reason
         pool.insert_file(item, "/media/cam/b.mov", src.clone());
         assert!(pool.offline_status(item).is_none());
+    }
+
+    /// A source whose frames fail to decode `fails` times, then decode.
+    struct FailsThenDecodes(MediaInfo, std::sync::atomic::AtomicU32);
+    impl MediaSource for FailsThenDecodes {
+        fn info(&self) -> &MediaInfo {
+            &self.0
+        }
+        fn video_frame(&self, _: FrameRequest) -> filmcraft_media::Result<Arc<VideoFrame>> {
+            let left = self.1.load(std::sync::atomic::Ordering::Relaxed);
+            if left > 0 {
+                self.1.store(left - 1, std::sync::atomic::Ordering::Relaxed);
+                // as the ProRes decoder words it
+                return Err(MediaError::Decode("decode error: corrupt slice 1005 in picture 0".into()));
+            }
+            Ok(Arc::new(VideoFrame::rgba8(2, 2, vec![7; 16])))
+        }
+        fn audio(&self, _start: i64, frames: usize, sample_rate: u32) -> filmcraft_media::Result<AudioBuffer> {
+            Ok(AudioBuffer::silence(sample_rate, 2, frames))
+        }
+    }
+
+    /// A file whose frames fail to decode (an Apple ProRes 4444 overlay the decoder rejects) used
+    /// to render as nothing with `media.status` "online" and an export that reported no offline
+    /// media. Now the item is marked unreadable with the decoder's reason, while the frame stays
+    /// an error (no slate burnt into exports); a single failure that decodes on retry marks nothing.
+    #[test]
+    fn frames_that_fail_to_decode_mark_the_item_unreadable() {
+        let info = GeneratorSource::new(filmcraft_media::Generator::ColorMatte { color: [0.0; 4] }, 16, 8, Default::default(), filmcraft_time::Tick(100))
+            .info()
+            .clone();
+        let req = FrameRequest { time: filmcraft_time::Tick(0), scale: 1.0 };
+        // damaged for good
+        let pool = MediaPool::default();
+        pool.insert_file(ItemId(1), "/media/overlays/act_05_alpha.mov", Arc::new(FailsThenDecodes(info.clone(), u32::MAX.into())));
+        let src = pool.cached(ItemId(1)).unwrap();
+        assert!(matches!(src.video_frame(req), Err(MediaError::Decode(_))));
+        let st = pool.offline_status(ItemId(1)).expect("the item says why it does not render");
+        assert_eq!(st.reason, OfflineReason::Unreadable);
+        assert_eq!(st.error, "decode error: corrupt slice 1005 in picture 0");
+        assert!(matches!(src.video_frame_unturned(req), Err(MediaError::Decode(_))));
+        // a decoder message that does not say what failed gets the prefix
+        let pool = MediaPool::default();
+        pool.insert_file(ItemId(3), "/media/c.mov", Arc::new(PartlyDecodable(info.clone())));
+        let _ = pool.cached(ItemId(3)).unwrap().video_frame(FrameRequest { time: filmcraft_time::Tick(1), scale: 1.0 });
+        assert_eq!(pool.offline_status(ItemId(3)).unwrap().error, "decode error: damaged slice");
+        // one hiccup, then it decodes
+        let pool = MediaPool::default();
+        pool.insert_file(ItemId(2), "/media/cam/b.mov", Arc::new(FailsThenDecodes(info.clone(), 1.into())));
+        assert_eq!(pool.cached(ItemId(2)).unwrap().video_frame(req).unwrap().to_rgba8(), vec![7; 16]);
+        assert!(pool.offline_status(ItemId(2)).is_none(), "a frame that decodes on retry marks nothing");
+        // and the export's list of offline media names it
+        let mut p = Project::new("p");
+        let id = p.add_item(
+            "act_05_alpha.mov",
+            filmcraft_project::Label::Iris,
+            ItemKind::Media(Box::new(filmcraft_project::MediaClip {
+                media: MediaRef::File { path: "/media/overlays/act_05_alpha.mov".into() },
+                info: info.clone(),
+                interpret: Default::default(),
+                mark_in: None,
+                mark_out: None,
+                markers: vec![],
+                offline: false,
+                proxy: None,
+                identity: None,
+            })),
+            None,
+        );
+        let pool = Arc::new(MediaPool::default());
+        pool.insert_file(id, "/media/overlays/act_05_alpha.mov", Arc::new(FailsThenDecodes(info, u32::MAX.into())));
+        let provider = pool.full_res_provider(Arc::new(p), Arc::new(crate::FsServices)).recording();
+        let src = filmcraft_render::SourceProvider::source(&provider, id).unwrap();
+        assert!(src.video_frame(req).is_err());
+        let listed = provider.offline_used();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!((listed[0].status, listed[0].error.as_str()), ("unreadable", "decode error: corrupt slice 1005 in picture 0"));
     }
 
     /// A source whose video decodes (`OK`) or fails as its mode says, switchable at run time.

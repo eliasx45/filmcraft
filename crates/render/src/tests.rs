@@ -1,7 +1,7 @@
 use super::*;
 use filmcraft_media::generators::GeneratorSource;
 use filmcraft_media::{DemoScene, Generator, MediaSource};
-use filmcraft_project::{Label, MediaClip, MediaRef, SequenceSettings, TrackKind};
+use filmcraft_project::{AudioChannels, Label, MediaClip, MediaRef, SequenceSettings, TrackKind};
 use filmcraft_time::{FrameRate, TICKS_PER_SECOND, TimeRange};
 
 fn setup() -> (Project, ItemId, ItemId, ItemId, SourceMap) {
@@ -338,6 +338,146 @@ fn audio_fx_limiter_holds_ceiling() {
     let peak = out.iter().fold(0f32, |m, s| m.max(s.abs()));
     let ceiling = 10f32.powf(-6.0 / 20.0);
     assert!(peak <= ceiling * 1.01 && peak > ceiling * 0.7, "peak {peak} vs ceiling {ceiling}");
+}
+
+#[test]
+fn hard_limiter_input_boost_uses_its_whole_range() {
+    // Effect Controls offers Input Boost from −30 to +30 dB; the DSP used to clamp it to 0…24 dB,
+    // so a cut did nothing and a boost above 24 dB stopped at 24. The tone is −20 dBFS (0.1).
+    let peak = |fx: &[(&str, &[(&str, f64)])]| {
+        let (p, seq, map) = tone_with(fx);
+        mix(&p, seq, &map, 24_000, 24_000).iter().fold(0f32, |m, s| m.max(s.abs()))
+    };
+    let cut = peak(&[("hard_limiter", &[("max", -0.1), ("boost", -10.0)])]);
+    assert!((20.0 * cut.log10() + 30.0).abs() < 0.1, "−10 dB boost: {} dBFS, expected −30", 20.0 * cut.log10());
+    let big = peak(&[("amplify", &[("gain", -10.0)]), ("hard_limiter", &[("max", -0.1), ("boost", 27.0)])]);
+    assert!((20.0 * big.log10() + 3.0).abs() < 0.1, "+27 dB boost: {} dBFS, expected −3", 20.0 * big.log10());
+}
+
+/// The per-sample gain (dB) a Volume keyframe set puts on the tone: the keyed mix over the
+/// unkeyed one, on the samples where the tone is far from a zero crossing.
+fn volume_gain_db(keys: &[(i64, f64, filmcraft_project::Interpolation)], start: i64, n: usize) -> Vec<Option<f64>> {
+    let (plain, seq, map) = tone_with(&[]);
+    let mut keyed = plain.clone();
+    let level = keyed.sequence_mut(seq).unwrap().audio_tracks[0].items[0].effect_mut("volume").unwrap().params.get_mut("level").unwrap();
+    for &(sample, db, interp) in keys {
+        // the clip starts at 0 with source_in 0: media time = timeline time
+        let t = Tick::from_units(sample, 48_000);
+        level.put_keyframe(t, ParamValue::Float(db));
+        if let Some(k) = level.keyframes.iter_mut().find(|k| k.time == t) {
+            k.interp = interp;
+        }
+    }
+    let (a, b) = (mix(&keyed, seq, &map, start, n), mix(&plain, seq, &map, start, n));
+    a.iter().zip(&b).map(|(y, x)| (x.abs() > 0.05).then(|| 20.0 * (*y as f64 / *x as f64).log10())).collect()
+}
+
+#[test]
+fn volume_keyframe_ramps_are_sample_accurate() {
+    use filmcraft_project::Interpolation::{Hold, Linear};
+    // 23.976 fps: frame 2 starts on sample 4004 and frame 3 on 6006, off the 64-sample grid. A
+    // one-frame ride down by 12 dB must start and end on those samples and follow the volume
+    // curve smoothly, not a staircase that starts up to 63 samples late (rides and ducking).
+    let start = 3_000;
+    let g = volume_gain_db(&[(4_004, 0.0, Linear), (6_006, -12.0, Linear)], start, 4_000);
+    let mut worst = 0.0f64;
+    let p = audio::VOLUME_CURVE_POWER;
+    for (i, v) in g.iter().enumerate() {
+        let s = start + i as i64;
+        let u = ((s - 4_004) as f64 / 2_002.0).clamp(0.0, 1.0);
+        let expect = 20.0 / p * (1.0 + (10f64.powf(p * -12.0 / 20.0) - 1.0) * u).log10();
+        if let Some(v) = v {
+            worst = worst.max((v - expect).abs());
+        }
+    }
+    assert!(worst < 0.01, "the ramp is up to {worst} dB off the volume curve");
+    // a Hold keyframe steps on its own sample, wherever it sits on the grid
+    let g = volume_gain_db(&[(4_004, 0.0, Hold), (5_000, -20.0, Hold)], start, 4_000);
+    for (i, v) in g.iter().enumerate() {
+        let s = start + i as i64;
+        if let Some(v) = v {
+            let expect = if s < 5_000 { 0.0 } else { -20.0 };
+            assert!((v - expect).abs() < 0.01, "sample {s}: {v} dB, expected {expect}");
+        }
+    }
+    // cutting the request elsewhere changes nothing
+    let (mut keyed, seq, map) = tone_with(&[]);
+    let level = keyed.sequence_mut(seq).unwrap().audio_tracks[0].items[0].effect_mut("volume").unwrap().params.get_mut("level").unwrap();
+    level.put_keyframe(Tick::from_units(4_004, 48_000), ParamValue::Float(0.0));
+    level.put_keyframe(Tick::from_units(6_006, 48_000), ParamValue::Float(-12.0));
+    let whole = mix(&keyed, seq, &map, 3_000, 4_000);
+    let mut parts = mix(&keyed, seq, &map, 3_000, 1_037);
+    parts.extend(mix(&keyed, seq, &map, 4_037, 2_963));
+    assert_eq!(whole, parts);
+}
+
+#[test]
+fn volume_fades_follow_premieres_curve() {
+    // A music fade in one of his edits, −31.8 to −52.6 dB over 16.66 s, measured in Premiere Pro's
+    // own export against the music file. A straight line in dB was 2.5 dB too quiet mid-fade.
+    // (the curve depends only on how far along the fade is: here it is squeezed onto the 4 s tone)
+    let len = 3 * 48_000 + 24_000;
+    let premiere = [(0.2188, -34.80), (0.3989, -37.75), (0.5190, -40.18), (0.6391, -42.42), (0.7592, -45.20), (0.9394, -50.55)];
+    for (u, measured) in premiere {
+        let at = (u * len as f64) as i64;
+        let g = volume_gain_db(&[(0, -31.8, filmcraft_project::Interpolation::Linear), (len, -52.6, filmcraft_project::Interpolation::Linear)], at, 64);
+        let got = g.iter().flatten().copied().sum::<f64>() / g.iter().flatten().count().max(1) as f64;
+        assert!((got - measured).abs() < 0.4, "{:.0} % into the fade: {got:.2} dB, Premiere {measured} dB", u * 100.0);
+    }
+}
+
+/// The first channel of a source's sound, as a mono file.
+struct MonoOf(SharedSource, filmcraft_media::MediaInfo);
+
+impl MediaSource for MonoOf {
+    fn info(&self) -> &filmcraft_media::MediaInfo {
+        &self.1
+    }
+    fn video_frame(&self, req: filmcraft_media::FrameRequest) -> filmcraft_media::Result<Arc<filmcraft_frame::VideoFrame>> {
+        self.0.video_frame(req)
+    }
+    fn audio(&self, start: i64, frames: usize, sample_rate: u32) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
+        let mut b = self.0.audio(start, frames, sample_rate)?;
+        b.channels.truncate(1);
+        Ok(b)
+    }
+}
+
+#[test]
+fn mono_clips_pan_with_the_minus_3_db_law_on_stereo_tracks() {
+    // Premiere plays a centred mono clip 3 dB down on each side of a stereo track; a dual-mono
+    // pair at 0 dB made his mono VO 3 dB louder in FilmCraft. A stereo source stays at unity.
+    let mono = |pan: Option<f64>, track: AudioChannels| {
+        let (mut p, seq, mut map) = tone_with(&[]);
+        let id = p.sequence(seq).unwrap().audio_tracks[0].items[0].item;
+        let tone = map.0[&id].clone();
+        let mut info = tone.info().clone();
+        info.audio_streams[0].channels = 1;
+        if let Some(it) = p.item_mut(id).and_then(|i| i.as_media_mut()) {
+            it.info = info.clone();
+        }
+        map.0.insert(id, Arc::new(MonoOf(tone, info)));
+        let q = p.sequence_mut(seq).unwrap();
+        q.audio_tracks[0].channels = track;
+        if let Some(b) = pan {
+            q.audio_tracks[0].items[0].effect_mut("panner").unwrap().param_mut("balance").unwrap().value = ParamValue::Float(b);
+        }
+        let b = audio::mix_sequence(&p, p.sequence(seq).unwrap(), 24_000, 4_800, &map);
+        let peak = |c: &[f32]| 20.0 * c.iter().fold(0f32, |m, s| m.max(s.abs())).log10();
+        (peak(&b.channels[0]), peak(&b.channels[1]))
+    };
+    // the tone is −20 dBFS
+    let (l, r) = mono(None, AudioChannels::Stereo);
+    assert!((l + 23.01).abs() < 0.05 && (r + 23.01).abs() < 0.05, "centred mono clip: {l:.2} / {r:.2} dBFS, expected −23.01 each");
+    let (l, r) = mono(Some(-100.0), AudioChannels::Stereo);
+    assert!((l + 20.0).abs() < 0.05 && r < -90.0, "hard left: {l:.2} / {r:.2} dBFS");
+    let (l, r) = mono(None, AudioChannels::Adaptive);
+    assert!((l + 23.01).abs() < 0.05 && (r + 23.01).abs() < 0.05, "adaptive track: {l:.2} / {r:.2}");
+    // a stereo source is untouched
+    let (p, seq, map) = tone_with(&[]);
+    let b = audio::mix_sequence(&p, p.sequence(seq).unwrap(), 24_000, 4_800, &map);
+    let l = 20.0 * b.channels[0].iter().fold(0f32, |m, s| m.max(s.abs())).log10();
+    assert!((l + 20.0).abs() < 0.05, "stereo source: {l:.2} dBFS");
 }
 
 #[test]

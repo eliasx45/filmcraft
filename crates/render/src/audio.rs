@@ -104,8 +104,12 @@ pub(crate) fn track_input_at(
 ) -> AudioBuffer {
     let Window { start, frames, sr } = win;
     let w = crate::mixer::width_of(track.channels);
-    let live =
-        ClipLive { vol: ovs.get(&(track.id, CLIP_LANE_VOLUME.to_string())).copied(), pan: ovs.get(&(track.id, CLIP_LANE_PAN.to_string())).copied(), depth };
+    let live = ClipLive {
+        vol: ovs.get(&(track.id, CLIP_LANE_VOLUME.to_string())).copied(),
+        pan: ovs.get(&(track.id, CLIP_LANE_PAN.to_string())).copied(),
+        depth,
+        mono_track: track.channels == AudioChannels::Mono,
+    };
     let range = TimeRange::from_bounds(Tick::from_units(start, sr as i64), Tick::from_units(start + frames as i64, sr as i64));
     let mut tbuf = AudioBuffer::silence(sr, w, frames);
     for item in track.items.iter().filter(|i| i.enabled && i.range().overlaps(&range)) {
@@ -180,6 +184,8 @@ struct ClipLive {
     pan: Option<Override>,
     /// How many nested sequences deep this track is ([`crate::MAX_NEST_DEPTH`] ends the descent).
     depth: u32,
+    /// A mono track: its own panner applies the −3 dB pan law in the mixer.
+    mono_track: bool,
 }
 
 /// Balance for stereo signals (clip Panner, stereo track pan): centre = unity on both sides, turning
@@ -207,6 +213,8 @@ fn mix_item(project: &Project, item: &TrackItem, timing: &TrackItem, win: Window
     }
     let w = out.channels.len();
     let n = (a1 - a0) as usize;
+    // a clip playing one source channel (a mono file, or one picked channel)
+    let mut mono_source = false;
     let buf = if let Some(nested) = project.sequence(item.item) {
         // Past the depth limit a nest is silent, like its picture is empty, so a sequence that
         // contains itself (a damaged project; the editor refuses to make one) cannot recurse
@@ -230,55 +238,193 @@ fn mix_item(project: &Project, item: &TrackItem, timing: &TrackItem, win: Window
         if !src.info().has_audio() {
             return;
         }
+        mono_source = src.info().audio_streams.get(item.audio_stream).is_some_and(|s| {
+            let (l, r) = source_pair(item, s.channels as usize);
+            l == r
+        });
         effected(item, &|m0, len| src.audio_stream(item.audio_stream, m0, len, sr).ok(), a0, n, sr, w)
     };
-    // gains: clip gain × Volume (keyframed, per 64-sample block) × channel volume × panner
+    // A mono clip on a stereo (or adaptive) track pans with the −3 dB constant-power law, as in
+    // Premiere Pro: centred, each side plays it 3 dB down (a dual-mono pair at 0 dB would be 3 dB
+    // louder than Premiere plays his mono VO and SFX). A mono track pans in the mixer instead.
+    let mono_law = w == 2 && mono_source && !live.mono_track;
+    let law = |b: f32| if mono_law { crate::mixer::pan_law_mono(b) } else { pan_gains(b) };
+    // gains: clip gain × Volume (keyframed, sample-accurate) × channel volume × panner
     let clip_gain = db_to_gain(item.gain_db);
     let vol = item.effect("volume").filter(|e| e.enabled && !e.param("bypass").and_then(|p| p.value.as_bool()).unwrap_or(false));
     let chv = item.effect("channel_volume").filter(|e| e.enabled && !e.param("bypass").and_then(|p| p.value.as_bool()).unwrap_or(false));
     let pan = item.effect("panner").filter(|e| e.enabled);
     let off = (a0 - start) as usize;
-    // Gains change on an absolute 64-sample grid, so the output does not depend on how callers cut
-    // the timeline into requests.
-    let mut blk = 0usize;
-    while blk < n {
-        let t_tl = Tick::from_units((a0 + blk as i64).div_euclid(64) * 64, sr as i64);
-        let mt = timing.source_time_at(t_tl);
+    // The clip's gains at timeline time `t_tl` (media time `mt`): left, right and the other
+    // channels of a 5.1 track.
+    let gains = |t_tl: Tick, mt: Tick| -> Gains {
         let level = |auto: f64| live.vol.map(|o| o.at(t_tl, auto)).unwrap_or(auto);
         let v = match vol {
-            Some(e) => db_to_gain(level(e.f64_at("level", mt))),
+            Some(e) => db_to_gain(level(volume_level_db(e, mt))),
             None if live.vol.is_some() => db_to_gain(level(0.0)),
             None => 1.0,
         };
         let (cl, cr) = chv.map(|e| (db_to_gain(e.f64_at("left", mt)), db_to_gain(e.f64_at("right", mt)))).unwrap_or((1.0, 1.0));
         let balance = |auto: f64| live.pan.map(|o| o.at(t_tl, auto)).unwrap_or(auto);
         let (pl, pr) = match pan {
-            Some(e) => pan_gains((balance(e.f64_at("balance", mt)) / 100.0) as f32),
-            None if live.pan.is_some() => pan_gains((balance(0.0) / 100.0) as f32),
+            Some(e) => law((balance(e.f64_at("balance", mt)) / 100.0) as f32),
+            None if live.pan.is_some() || mono_law => law((balance(0.0) / 100.0) as f32),
             None => (1.0, 1.0),
         };
         let g = clip_gain * v;
-        let end = (((a0 + blk as i64).div_euclid(64) + 1) * 64 - a0).min(n as i64) as usize;
-        if w == 2 {
-            for i in blk..end {
-                let (l, r) = (buf[0][i], buf[1][i]);
-                out.channels[0][off + i] += l * g * cl * pl;
-                out.channels[1][off + i] += r * g * cr * pr;
+        if w == 2 { [g * cl * pl, g * cr * pr, g] } else { [g * cl, g * cr, g] }
+    };
+    // The keyframes of the gain parameters (media time): the corners of the gain curve.
+    let mut corners: Vec<Tick> = Vec::new();
+    for (e, ids) in [(vol, &["level"][..]), (chv, &["left", "right"][..]), (pan, &["balance"][..])] {
+        for p in ids.iter().filter_map(|id| e.and_then(|e| e.param(id))) {
+            corners.extend(p.keyframes.iter().map(|k| k.time));
+        }
+    }
+    corners.sort_unstable();
+    corners.dedup();
+    // Gains are evaluated on an absolute grid of GAIN_GRID samples and at every keyframe, and
+    // interpolated sample by sample in between, so a volume ramp starts and ends on the exact
+    // sample of its keyframes without steps, and the output does not depend on how callers cut
+    // the timeline into requests.
+    let tick_at = |s: i64| Tick::from_units(s, sr as i64);
+    let mut carry: Option<(i64, Gains)> = None;
+    let mut pts: Vec<Corner> = Vec::new();
+    let mut blk = 0usize;
+    while blk < n {
+        let g0s = (a0 + blk as i64).div_euclid(GAIN_GRID) * GAIN_GRID;
+        let g1s = g0s + GAIN_GRID;
+        let (t0, t1) = (tick_at(g0s), tick_at(g1s));
+        let (mt0, mt1) = (timing.source_time_at(t0), timing.source_time_at(t1));
+        let first = match carry {
+            Some((s, g)) if s == g0s => g,
+            _ => gains(t0, mt0),
+        };
+        let next = gains(t1, mt1);
+        carry = Some((g1s, next));
+        // keyframes inside the block; one on its end is approached from the side before it, so a
+        // Hold keyframe on the grid steps there instead of ramping over the block before it
+        pts.clear();
+        let forward = mt1 >= mt0;
+        // the gains just before (`before`) and from (`at`) a keyframe at media time `k`
+        let sides = |k: Tick| if forward { (k - Tick(1), k) } else { (k, k - Tick(1)) };
+        let mut last = next;
+        if mt1 != mt0 {
+            let (lo, hi) = if forward { (mt0, mt1) } else { (mt1, mt0) };
+            let span = (mt1 - mt0).0 as f64;
+            for &k in corners.iter().skip(corners.partition_point(|k| *k <= lo)).take_while(|k| **k < hi) {
+                let frac = (k - mt0).0 as f64 / span;
+                let tk = t0 + Tick(((t1 - t0).0 as f64 * frac).round() as i64);
+                let (b, a) = sides(k);
+                pts.push(Corner { pos: frac * GAIN_GRID as f64, before: gains(tk, b), at: gains(tk, a) });
+            }
+            pts.sort_by(|x, y| x.pos.total_cmp(&y.pos));
+            if corners.binary_search(&mt1).is_ok() {
+                last = gains(t1, sides(mt1).0);
+            }
+        }
+        let end = ((g1s - a0).min(n as i64)) as usize;
+        if pts.is_empty() && first == last {
+            let [gl, gr, go] = first;
+            if w == 2 {
+                for i in blk..end {
+                    out.channels[0][off + i] += buf[0][i] * gl;
+                    out.channels[1][off + i] += buf[1][i] * gr;
+                }
+            } else {
+                for (c, (dst, src)) in out.channels.iter_mut().zip(&buf).enumerate() {
+                    let gc = match c {
+                        chans::L => gl,
+                        chans::R => gr,
+                        _ => go,
+                    };
+                    for i in blk..end {
+                        dst[off + i] += src[i] * gc;
+                    }
+                }
             }
         } else {
-            for (c, (dst, src)) in out.channels.iter_mut().zip(&buf).enumerate() {
-                let gc = g * match c {
-                    chans::L => cl,
-                    chans::R => cr,
-                    _ => 1.0,
-                };
-                for i in blk..end {
-                    dst[off + i] += src[i] * gc;
+            for i in blk..end {
+                let g = gain_between((a0 + i as i64 - g0s) as f64, first, last, &pts);
+                if w == 2 {
+                    out.channels[0][off + i] += buf[0][i] * g[0];
+                    out.channels[1][off + i] += buf[1][i] * g[1];
+                } else {
+                    for (c, (dst, src)) in out.channels.iter_mut().zip(&buf).enumerate() {
+                        let gc = match c {
+                            chans::L => g[0],
+                            chans::R => g[1],
+                            _ => g[2],
+                        };
+                        dst[off + i] += src[i] * gc;
+                    }
                 }
             }
         }
         blk = end;
     }
+}
+
+/// How clip Volume moves between two keyframes: linearly in amplitude^`VOLUME_CURVE_POWER`,
+/// between a straight line in dB (0) and in amplitude (1). Fitted to a Premiere Pro export (a
+/// music fade from −31.8 to −52.6 dB over 16.7 s in one of his edits, measured against its source):
+/// this curve matches it within 0.10 dB RMS (0.24 dB at worst), where a straight line in dB was
+/// up to 2.7 dB too quiet mid-fade.
+pub const VOLUME_CURVE_POWER: f64 = 0.44;
+
+/// The clip Volume level (dB) at media time `mt`, keyframes followed along Premiere's curve
+/// ([`VOLUME_CURVE_POWER`]): the keyframes' own interpolation (linear, eased, Bezier) gives how far
+/// along the segment the level is, the curve where it is. Hold segments and static levels are as
+/// stored.
+pub fn volume_level_db(e: &filmcraft_project::EffectInstance, mt: Tick) -> f64 {
+    let db = e.f64_at("level", mt);
+    let Some(keys) = e.param("level").map(|p| &p.keyframes).filter(|k| k.len() > 1) else { return db };
+    let i = keys.partition_point(|k| k.time <= mt);
+    let (Some(a), Some(b)) = (i.checked_sub(1).and_then(|j| keys.get(j)), keys.get(i)) else { return db };
+    if a.interp == filmcraft_project::Interpolation::Hold {
+        return db;
+    }
+    let (Some(d0), Some(d1)) = (a.value.as_f64(), b.value.as_f64()) else { return db };
+    if !(d0.is_finite() && d1.is_finite() && db.is_finite()) || (d1 - d0).abs() < 1e-9 {
+        return db;
+    }
+    let u = ((db - d0) / (d1 - d0)).clamp(0.0, 1.0);
+    let p = VOLUME_CURVE_POWER;
+    let (x0, x1) = (10f64.powf(p * d0 / 20.0), 10f64.powf(p * d1 / 20.0));
+    let x = x0 + (x1 - x0) * u;
+    if x > 0.0 { 20.0 / p * x.log10() } else { f64::NEG_INFINITY }
+}
+
+/// Samples between the points where clip gains are evaluated exactly (besides keyframes).
+const GAIN_GRID: i64 = 64;
+
+/// Linear gains of a clip: left, right, and the other channels of a 5.1 track.
+type Gains = [f32; 3];
+
+/// A keyframe inside a gain block: its position (samples from the block start) and the gains
+/// just before it and from it on (they differ at a Hold keyframe).
+struct Corner {
+    pos: f64,
+    before: Gains,
+    at: Gains,
+}
+
+/// The gains at position `j` (samples from the block start) of a block that starts at `first`,
+/// ends at `last` ([`GAIN_GRID`] samples on) and has `corners` (sorted) inside it: linear in
+/// between.
+fn gain_between(j: f64, first: Gains, last: Gains, corners: &[Corner]) -> Gains {
+    let lerp = |a: Gains, b: Gains, p0: f64, p1: f64| {
+        let f = if p1 > p0 { ((j - p0) / (p1 - p0)).clamp(0.0, 1.0) as f32 } else { 1.0 };
+        [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f]
+    };
+    let (mut p0, mut g0) = (0.0, first);
+    for c in corners {
+        if j < c.pos {
+            return lerp(g0, c.before, p0, c.pos);
+        }
+        (p0, g0) = (c.pos, c.at);
+    }
+    lerp(g0, last, p0, GAIN_GRID as f64)
 }
 
 /// `len` samples of a nested sequence's mix starting at sample `m0` of its own time, counted at
