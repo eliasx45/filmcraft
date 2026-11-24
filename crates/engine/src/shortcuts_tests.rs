@@ -317,6 +317,10 @@ fn elias_preset_preserves_azerty_positions_and_windows_undo() {
         assert!(bindings.iter().any(|b| b.command == "clip.nest" && b.keys == "N"));
         assert!(bindings.iter().any(|b| b.command == "edit.undo" && b.keys == "Ctrl+W"));
         assert!(bindings.iter().any(|b| b.command == "edit.redo" && b.keys == "Ctrl+Shift+W"));
+        // the AZERTY digits 1 / 2 (Shift+& / Shift+é) ease keyframes in Effect Controls
+        for (cmd, keys) in [("keyframes.easeIn", "Physical+Shift+1"), ("keyframes.easeOut", "Physical+Shift+2"), ("keyframes.easeIn", "Physical+1")] {
+            assert!(bindings.iter().any(|b| b.command == cmd && b.keys == keys && b.panel.as_deref() == Some("Effect Controls")), "{cmd} {keys}");
+        }
         for b in bindings {
             assert!(Chord::parse(&b.keys).is_ok(), "{}", b.keys);
         }

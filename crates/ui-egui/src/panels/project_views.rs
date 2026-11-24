@@ -415,7 +415,11 @@ fn rename_field(app: &mut FilmcraftApp, ui: &mut egui::Ui, r: Rect, item: Option
     }
     let mut text = rn.text;
     let id = egui::Id::new(("rename-field", pre, item, bin));
-    let resp = ui.put(r, egui::TextEdit::singleline(&mut text).id(id).font(egui::FontId::proportional(font(app))).margin(vec2(3.0, 1.0)));
+    // centre the text vertically like the name it replaces (a fixed top margin drew it higher)
+    let font_id = egui::FontId::proportional(font(app));
+    let row_h = ui.fonts_mut(|f| f.row_height(&font_id));
+    let margin_y = ((r.height() - row_h) / 2.0).max(0.0);
+    let resp = ui.put(r, egui::TextEdit::singleline(&mut text).id(id).font(font_id).margin(vec2(2.0, margin_y)).vertical_align(egui::Align::Center));
     app.auto.add(&format!("{pre}.rename"), r, "Rename");
     // take keyboard focus the first frame the field is shown
     let shown = egui::Id::new("project-rename-shown");
@@ -443,12 +447,22 @@ fn rename_field(app: &mut FilmcraftApp, ui: &mut egui::Ui, r: Rect, item: Option
 
 /// A second click on the name of the only selected item starts renaming it (after the
 /// double-click interval, so a double-click still opens it).
-fn slow_click_rename(app: &mut FilmcraftApp, ui: &egui::Ui, resp: &egui::Response, name_rect: Rect, id: ItemId, was_selected: bool) {
+/// A double-click on the name renames it at once (like Enter); a double-click elsewhere on the
+/// item (its icon, thumbnail or other columns) still opens it. True when the double-click renamed.
+fn slow_click_rename(app: &mut FilmcraftApp, ui: &egui::Ui, resp: &egui::Response, name_rect: Rect, id: ItemId, was_selected: bool) -> bool {
     let key = egui::Id::new("project-rename-pending");
     let now = ui.input(|i| i.time);
     if resp.double_clicked() {
         ui.ctx().data_mut(|d| d.remove::<(u64, f64)>(key));
-        return;
+        let on_name = resp.interact_pointer_pos().is_some_and(|p| name_rect.contains(p));
+        if on_name && ui.input(|i| i.modifiers.is_none()) {
+            let name = app.session.project.item(id).map(|i| i.name.clone()).unwrap_or_default();
+            app.session.state.project_selection = vec![id];
+            app.ui.project_panel.selected_bin = None;
+            app.ui.project_panel.rename = Some(crate::panels::project::Rename { item: Some(id.0), bin: None, text: name, panel: String::new() });
+            return true;
+        }
+        return false;
     }
     if resp.clicked()
         && was_selected
@@ -456,7 +470,8 @@ fn slow_click_rename(app: &mut FilmcraftApp, ui: &egui::Ui, resp: &egui::Respons
         && ui.input(|i| i.modifiers.is_none())
         && resp.interact_pointer_pos().is_some_and(|p| name_rect.contains(p))
     {
-        ui.ctx().data_mut(|d| d.insert_temp(key, (id.0, now + 0.5)));
+        // just past the double-click interval (egui's is 0.3 s), so a double-click still wins
+        ui.ctx().data_mut(|d| d.insert_temp(key, (id.0, now + 0.32)));
     }
     if let Some((pid, at)) = ui.ctx().data(|d| d.get_temp::<(u64, f64)>(key))
         && pid == id.0
@@ -471,6 +486,7 @@ fn slow_click_rename(app: &mut FilmcraftApp, ui: &egui::Ui, resp: &egui::Respons
             ui.ctx().request_repaint();
         }
     }
+    false
 }
 
 // ------------------------------------------------------------------------------------ list view
@@ -781,8 +797,9 @@ fn list_bin(app: &mut FilmcraftApp, ui: &mut egui::Ui, bin: &Bin, depth: usize, 
             x += c.width;
         }
         app.auto.add(&format!("{}.item.{}", v.prefix, id.0), r.intersect(ui.clip_rect()), &it.name);
-        slow_click_rename(app, ui, &resp, name_r, id, selected);
-        item_interactions(app, ui, v, &resp, id, &it.kind, actions, true, true);
+        if !slow_click_rename(app, ui, &resp, name_r, id, selected) {
+            item_interactions(app, ui, v, &resp, id, &it.kind, actions, true, true);
+        }
     }
 }
 
@@ -984,8 +1001,9 @@ pub fn icon_view(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, v: &View
                 if let Some(resp) = card(app, ui, r, id, &v.prefix, true, true, Sense::click_and_drag()) {
                     note_hit(ui, v, id, r);
                     let name_r = Rect::from_min_max(pos2(r.min.x, r.min.y + th_h), r.max);
-                    slow_click_rename(app, ui, &resp, name_r, id, was_selected);
-                    item_interactions(app, ui, v, &resp, id, &kind, actions, true, true);
+                    if !slow_click_rename(app, ui, &resp, name_r, id, was_selected) {
+                        item_interactions(app, ui, v, &resp, id, &kind, actions, true, true);
+                    }
                 }
             }
         }

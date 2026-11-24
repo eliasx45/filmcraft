@@ -530,6 +530,12 @@ pub const ELIAS: &[Entry] = &[
     ("graphics.nudgeLeft5", "Cmd+Shift+Left", "Program"),
     ("playback.loop", "Cmd+L", "Effect Controls"),
     ("edit.clear", "Backspace", "Effect Controls"),
+    // AZERTY: the digits 1 / 2 are Shift+& / Shift+é, so they ease the selected keyframes too
+    // (over Project / Source panel while keyframes are selected); unshifted & / é still do
+    ("keyframes.easeIn", "Physical+1", "Effect Controls"),
+    ("keyframes.easeIn", "Physical+Shift+1", "Effect Controls"),
+    ("keyframes.easeOut", "Physical+2", "Effect Controls"),
+    ("keyframes.easeOut", "Physical+Shift+2", "Effect Controls"),
     ("mediaBrowser.openInSource", "Shift+O", "Media Browser"),
     ("graphics.newRectangle", "Cmd+Alt+R", ""),
     ("graphics.newEllipse", "Cmd+Alt+E", ""),
@@ -597,6 +603,8 @@ pub const ELIAS: &[Entry] = &[
     ("markers.markIn", "I", ""),
     ("app.settings.general", "Cmd+,", ""),
     ("edit.pasteAttributes", "Shift+V", ""),
+    // Premiere's default too, so the chord Elias reaches for still opens Paste Attributes
+    ("edit.pasteAttributes", "Cmd+Alt+V", ""),
     ("multicam.cutToCamera3", "Physical+Ctrl+3", ""),
     ("edit.paste", "Cmd+V", ""),
     ("multicam.cutToCamera4", "Physical+Ctrl+4", ""),

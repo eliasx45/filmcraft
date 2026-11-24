@@ -265,6 +265,19 @@ impl EffectSel {
     }
 }
 
+/// A keyframe copied in Effect Controls (`effects.copyKeyframes`): which effect (id and its
+/// instance among same-id effects), parameter and mask it belongs to, and its offset in timeline
+/// ticks from the earliest copied keyframe.
+#[derive(Clone, Debug)]
+pub struct CopiedKeyframe {
+    pub effect: String,
+    pub instance: usize,
+    pub param: String,
+    pub mask: Option<usize>,
+    pub offset: Tick,
+    pub key: filmcraft_project::Keyframe,
+}
+
 /// Editing state that commands depend on (not project data, but headless-relevant).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EditorState {
@@ -299,6 +312,14 @@ pub struct EditorState {
     /// Timeline clipboard (serialized track items with their relative track index).
     #[serde(skip)]
     pub clipboard: Vec<(TrackKind, usize, filmcraft_project::TrackItem)>,
+    /// Effects copied in Effect Controls (`effects.copy`): the clip they came from (for keyframe
+    /// retiming), its track kind and the indices of the copied effects. `effects.paste` puts them
+    /// on the selected clips.
+    #[serde(skip)]
+    pub effect_clipboard: Option<(TrackKind, filmcraft_project::TrackItem, Vec<usize>)>,
+    /// Keyframes copied in Effect Controls; `effects.pasteKeyframes` puts them at the playhead.
+    #[serde(skip)]
+    pub keyframe_clipboard: Vec<CopiedKeyframe>,
     pub default_video_transition: String,
     pub default_audio_transition: String,
     /// Selected edit points (trim mode).

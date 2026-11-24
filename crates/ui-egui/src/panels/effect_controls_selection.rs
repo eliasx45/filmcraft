@@ -69,8 +69,10 @@ fn limits(app: &FilmcraftApp, keys: &[KeyframeRef]) -> Option<(i64, i64)> {
         if !speed.is_finite() || speed == 0.0 || it.duration < frame {
             return None;
         }
-        let da = (it.moving_source_time_at(it.start) - key.time).0 as f64 / speed;
-        let db = (it.moving_source_time_at(it.end() - frame) - key.time).0 as f64 / speed;
+        // same range as effects.moveKeyframes: a key outside the visible range moves back toward it
+        let (a, b) = (it.moving_source_time_at(it.start), it.moving_source_time_at(it.end() - frame));
+        let da = (a.min(b).min(key.time) - key.time).0 as f64 / speed;
+        let db = (a.max(b).max(key.time) - key.time).0 as f64 / speed;
         low = low.max(da.min(db).ceil() as i64);
         high = high.min(da.max(db).floor() as i64);
     }

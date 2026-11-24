@@ -207,6 +207,8 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             let mut order: Vec<usize> = (0..it.effects.len()).collect();
             order.sort_by_key(|i| !it.effects[*i].def().is_some_and(|d| d.intrinsic));
             let mut after_fixed = false;
+            let fx_drag_id = egui::Id::new("ec-effect-drag");
+            let mut headers: Vec<(usize, Rect)> = Vec::new();
             for idx in order {
                 let e = &it.effects[idx];
                 let Some(def) = e.def() else { continue };
@@ -220,8 +222,17 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 };
                 let key = format!("{}:{}", clip.0, idx);
                 let open = !app.ui.collapsed_fx.contains(&key);
-                let selected = app.session.state.selected_effect.as_ref().is_some_and(|s| s.clip == clip && s.index(&it.effects) == Some(idx));
-                let (r, resp) = bui.allocate_exact_size(vec2(body.width(), ROW_H), Sense::click());
+                let primary = app.session.state.selected_effect.as_ref().filter(|s| s.clip == clip).and_then(|s| s.index(&it.effects));
+                let selected = primary == Some(idx) || (app.ui.effect_multi.0 == clip.0 && app.ui.effect_multi.1.contains(&idx));
+                // added effects drag to change their order; the fixed ones stay on top
+                let sense = if def.intrinsic { Sense::click() } else { Sense::click_and_drag() };
+                let (r, resp) = bui.allocate_exact_size(vec2(body.width(), ROW_H), sense);
+                if !def.intrinsic {
+                    headers.push((idx, r));
+                    if resp.drag_started() {
+                        bui.ctx().data_mut(|d| d.insert_temp(fx_drag_id, (clip.0, idx)));
+                    }
+                }
                 if selected {
                     bui.painter().rect_filled(crate::panels::effect_controls::row_fill(r), 0.0, t.row_selected);
                 } else if resp.hovered() {
@@ -266,7 +277,29 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                         app.ui.collapsed_fx.retain(|k| *k != key);
                     }
                 } else if resp.clicked() && !fxresp.clicked() && !rresp.clicked() {
-                    actions.push(("effects.select".into(), json!({"clip": clip.0, "effect": idx})));
+                    // Cmd-click adds or removes an effect, Shift-click selects the run from the
+                    // selected one (for Copy); a plain click selects just this one
+                    let mods = bui.input(|i| i.modifiers);
+                    // selecting effects deselects keyframes, so Copy takes the effects
+                    app.ui.keyframe_selection.clear();
+                    let multi = &mut app.ui.effect_multi;
+                    if multi.0 != clip.0 {
+                        *multi = (clip.0, Vec::new());
+                    }
+                    match primary {
+                        Some(p) if mods.command && p != idx => {
+                            if let Some(at) = multi.1.iter().position(|i| *i == idx) {
+                                multi.1.remove(at);
+                            } else {
+                                multi.1.push(idx);
+                            }
+                        }
+                        Some(p) if mods.shift => multi.1 = (p.min(idx)..=p.max(idx)).filter(|i| *i != p).collect(),
+                        _ => {
+                            multi.1.clear();
+                            actions.push(("effects.select".into(), json!({"clip": clip.0, "effect": idx})));
+                        }
+                    }
                 }
                 let mut save_preset = false;
                 let fx_id = e.effect.clone();
@@ -303,6 +336,33 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 }
                 if crate::panels::masks::maskable(e) {
                     crate::panels::masks::effect_rows(app, bui, body, clip, idx, e, mt_now, &mut actions, &lane, &lx, it, &mut keys);
+                }
+            }
+            // an effect header being dragged: a line shows where it lands, release moves it
+            if let Some((dclip, from)) = bui.ctx().data(|d| d.get_temp::<(u64, usize)>(fx_drag_id))
+                && dclip == clip.0
+            {
+                let end_y = bui.min_rect().max.y;
+                if let Some(p) = bui.ctx().pointer_latest_pos() {
+                    let target = headers.iter().find(|(_, r)| r.center().y > p.y).copied();
+                    let y = target.map_or(end_y, |(_, r)| r.min.y);
+                    let x = headers.first().map_or(body.min.x, |(_, r)| r.min.x);
+                    bui.painter().line_segment([pos2(x, y), pos2(lane.max.x, y)], Stroke::new(2.0, t.accent));
+                    if bui.input(|i| !i.pointer.any_down()) && body.contains(p) {
+                        let mut params = json!({"clip": clip.0, "from": from});
+                        if let Some((before, _)) = target {
+                            params["before"] = json!(before);
+                        }
+                        actions.push(("effects.reorder".into(), params));
+                        bui.ctx().data_mut(|d| d.remove::<(u64, usize)>(fx_drag_id));
+                    } else if bui.input(|i| !i.pointer.any_down()) {
+                        // released outside the panel: nothing moves
+                        bui.ctx().data_mut(|d| d.remove::<(u64, usize)>(fx_drag_id));
+                    } else {
+                        bui.ctx().request_repaint();
+                    }
+                } else {
+                    bui.ctx().data_mut(|d| d.remove::<(u64, usize)>(fx_drag_id));
                 }
             }
         }

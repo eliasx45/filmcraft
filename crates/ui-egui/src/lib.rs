@@ -1619,7 +1619,7 @@ impl FilmcraftApp {
                     });
                     found
                 } else {
-                    i.consume_key(*m, *k)
+                    consume_logical(&mut i.events, *m, *k)
                 };
                 if consumed {
                     fire.push(id.clone());
@@ -1658,10 +1658,37 @@ impl FilmcraftApp {
             } else {
                 json!({})
             };
+            let before = self.session.playhead();
             if let Err(e) = menus::invoke(self, ctx, &id, params) {
                 self.ui.status = e;
             }
+            // A shortcut that moves the playhead during playback must win over the clock, which
+            // would pull it straight back. Like Premiere, going to an edit point (S/Z, Up/Down)
+            // stops on it; other jumps keep playing from the new spot.
+            if self.session.playhead() != before {
+                if matches!(id.as_str(), "playhead.nextEdit" | "playhead.prevEdit" | "playhead.nextEditAnyTrack" | "playhead.prevEditAnyTrack") {
+                    if self.playback.playing {
+                        self.stop();
+                    }
+                } else {
+                    self.reanchor_playback(ctx);
+                }
+            }
         }
+    }
+
+    /// Continue running playback from the current playhead (it was moved while playing).
+    fn reanchor_playback(&mut self, ctx: &egui::Context) {
+        // during the preroll the clock anchors on the playhead when the preroll ends
+        if !self.playback.playing || self.playback.preroll.is_some() {
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        self.playback.anchor_tick = self.session.playhead();
+        self.playback.anchor_time = now;
+        self.playback.audio_seen = (0, now);
+        self.start_audio();
+        ctx.request_repaint();
     }
 
     // ---------------------------------------------------------------- control channel
@@ -2772,6 +2799,55 @@ mod audio_recovery_tests {
 /// with a modifier are not what a text field or an IME consumes, so they keep working.
 fn lets_text_field_keep(modifiers: egui::Modifiers, text_focused: bool) -> bool {
     text_focused && menus::specificity(modifiers) == 0
+}
+
+/// `InputState::consume_key` for a binding: extra Shift and Alt are ignored, as egui does, since
+/// some layouts need them to type `+`, `[` or `)`, except that a letter key needs Alt exactly as
+/// bound. No layout needs Alt to type a letter, and without this `Cmd+Alt+V` (Paste Attributes in
+/// Premiere) ran the `Cmd+V` binding and pasted the clipboard at the playhead whenever the keymap
+/// had nothing on `Cmd+Alt+V`.
+fn consume_logical(events: &mut Vec<egui::Event>, m: egui::Modifiers, k: egui::Key) -> bool {
+    let letter = k.name().len() == 1 && k.name().chars().all(|c| c.is_ascii_alphabetic());
+    let mut found = false;
+    events.retain(|e| {
+        let hit = matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. }
+            if *key == k && modifiers.matches_logically(m) && (!letter || modifiers.alt == m.alt));
+        found |= hit;
+        !hit
+    });
+    found
+}
+
+#[cfg(test)]
+mod consume_logical_tests {
+    use super::consume_logical;
+    use egui::{Event, Key, Modifiers};
+
+    fn press(key: Key, modifiers: Modifiers) -> Vec<Event> {
+        vec![Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers }]
+    }
+
+    #[test]
+    fn cmd_alt_letter_does_not_run_the_cmd_letter_binding() {
+        let cmd_alt = Modifiers::COMMAND | Modifiers::ALT;
+        let mut ev = press(Key::V, cmd_alt);
+        assert!(!consume_logical(&mut ev, Modifiers::COMMAND, Key::V), "Cmd+Alt+V is not Paste");
+        assert!(consume_logical(&mut ev, cmd_alt, Key::V), "Cmd+Alt+V still matches its own binding");
+        assert!(ev.is_empty());
+        let mut ev = press(Key::V, Modifiers::ALT);
+        assert!(!consume_logical(&mut ev, Modifiers::NONE, Key::V), "Alt+V is not the Selection tool");
+    }
+
+    #[test]
+    fn extra_shift_and_alt_still_match_symbols() {
+        // a layout may need Shift or Alt to type these
+        let mut ev = press(Key::CloseBracket, Modifiers::COMMAND | Modifiers::ALT | Modifiers::SHIFT);
+        assert!(consume_logical(&mut ev, Modifiers::COMMAND, Key::CloseBracket));
+        let mut ev = press(Key::Plus, Modifiers::SHIFT);
+        assert!(consume_logical(&mut ev, Modifiers::NONE, Key::Plus));
+        let mut ev = press(Key::V, Modifiers::COMMAND | Modifiers::SHIFT);
+        assert!(consume_logical(&mut ev, Modifiers::COMMAND, Key::V), "extra Shift is still ignored on letters");
+    }
 }
 
 #[cfg(test)]

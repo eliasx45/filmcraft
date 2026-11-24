@@ -221,34 +221,71 @@ fn nudge_time(s: &mut Session, frames: i64) -> Result<Value> {
 }
 
 /// Nudge the selected clips one track up (`up`) or down, as the timeline shows them: video up is
-/// V(n+1), audio up is A(n-1).
+/// V(n+1), audio up is A(n-1). Past the top video track or the bottom audio track a new track is
+/// added for them, as dragging clips into the empty space there does (one undo step).
 fn nudge_track(s: &mut Session, up: bool) -> Result<Value> {
     let seq = s.active_sequence().ok_or(EngineError::NoSequence)?;
-    let mut moves = Vec::new();
+    // `None` as the destination: the new track added past the last one of that kind
+    let mut moves: Vec<(ClipId, Option<TrackId>, TrackKind, Tick)> = Vec::new();
+    let mut new_audio_channels = None;
     let mut blocked = 0usize;
     for c in &s.state.selection {
         let Some((tid, it)) = seq.find_item(*c) else { continue };
         let Some(tr) = seq.track(tid) else { continue };
         let list = seq.tracks(tr.kind);
-        let idx = list.iter().position(|t| t.id == tid).unwrap_or(0) as i64;
-        let step = match (tr.kind, up) {
-            (TrackKind::Video, true) | (TrackKind::Audio, false) => 1,
-            _ => -1,
-        };
-        // a clip already on the outermost track stays put (a linked video+audio selection must not
-        // fail because its audio has nowhere to go)
-        let Some(dest) = usize::try_from(idx + step).ok().and_then(|i| list.get(i)) else {
-            blocked += 1;
-            continue;
-        };
-        moves.push((*c, dest.id, it.start));
+        let Some(idx) = list.iter().position(|t| t.id == tid) else { continue };
+        let outward = matches!((tr.kind, up), (TrackKind::Video, true) | (TrackKind::Audio, false));
+        let dest = if outward { idx.checked_add(1) } else { idx.checked_sub(1) };
+        match dest.and_then(|i| list.get(i)) {
+            Some(d) => moves.push((*c, Some(d.id), tr.kind, it.start)),
+            None if outward && list.len() < crate::sequence_tools::MAX_TRACKS => {
+                if tr.kind == TrackKind::Audio {
+                    new_audio_channels.get_or_insert(tr.channels);
+                }
+                moves.push((*c, None, tr.kind, it.start));
+            }
+            // a clip already on V1 / A1 stays put (a linked video+audio selection must not fail
+            // because its audio has nowhere to go)
+            None => blocked += 1,
+        }
     }
     if moves.is_empty() {
         let why = if blocked > 0 { "no track to move to" } else { "no clips selected" };
         return Err(EngineError::Other(why.into()));
     }
-    s.edit_sequence("Nudge", |q, ctx, _| Ok(edit::move_items(q, &moves, false, ctx)?))?;
-    Ok(json!({"moved": moves.len()}))
+    let n = moves.len();
+    s.edit_sequence("Nudge", |q, ctx, _| {
+        let mut added: [Option<TrackId>; 2] = [None, None];
+        let mut resolved = Vec::with_capacity(moves.len());
+        for (c, dest, kind, start) in &moves {
+            let id = match dest {
+                Some(d) => *d,
+                None => {
+                    let slot = usize::from(*kind == TrackKind::Audio);
+                    match added.get(slot).copied().flatten() {
+                        Some(d) => d,
+                        None => {
+                            let id = TrackId(ctx.alloc());
+                            let tracks = q.tracks_mut(*kind);
+                            let word = if *kind == TrackKind::Video { "Video" } else { "Audio" };
+                            let mut t = filmcraft_project::Track::new(id, *kind, format!("{word} {}", tracks.len() + 1));
+                            if let Some(ch) = new_audio_channels.filter(|_| *kind == TrackKind::Audio) {
+                                t.channels = ch;
+                            }
+                            tracks.push(t);
+                            if let Some(a) = added.get_mut(slot) {
+                                *a = Some(id);
+                            }
+                            id
+                        }
+                    }
+                }
+            };
+            resolved.push((*c, id, *start));
+        }
+        Ok(edit::move_items(q, &resolved, false, ctx)?)
+    })?;
+    Ok(json!({"moved": n}))
 }
 
 fn slip_selection(s: &mut Session, frames: i64) -> Result<Value> {

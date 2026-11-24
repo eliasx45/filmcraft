@@ -182,6 +182,102 @@ pub fn targets_source(app: &FilmcraftApp, params: &Value) -> bool {
 
 /// Execute a UI or engine command by id.
 pub fn invoke(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut params: Value) -> Result<Value, String> {
+    // The native macOS menu takes Cmd+A/C/X as key equivalents, so the focused text field (a
+    // Project rename, a search box…) never sees them: hand them back to the field as egui input.
+    if ctx.text_edit_focused() && matches!(id, "edit.selectAll" | "edit.copy" | "edit.cut") {
+        let modifiers = egui::Modifiers::COMMAND;
+        ctx.input_mut(|i| {
+            i.events.push(match id {
+                "edit.copy" => egui::Event::Copy,
+                "edit.cut" => egui::Event::Cut,
+                _ => egui::Event::Key { key: egui::Key::A, physical_key: Some(egui::Key::A), pressed: true, repeat: false, modifiers },
+            });
+        });
+        ctx.request_repaint();
+        return Ok(Value::Null);
+    }
+    // Copy / Paste / Select All in the Project panel act on project items (copies of footage,
+    // sequences…), not on timeline clips.
+    if app.ui.focused == PanelKind::Project && params.as_object().is_none_or(|o| o.is_empty()) {
+        match id {
+            "edit.copy" if !app.session.state.project_selection.is_empty() => {
+                app.ui.project_panel.clipboard = app.session.state.project_selection.iter().map(|i| i.0).collect();
+                return Ok(json!({"copied": app.ui.project_panel.clipboard.len()}));
+            }
+            // the native menu's Cmd+A arrives here, not through `handle_shortcuts`
+            "edit.selectAll" => {
+                let (cmd, params) = crate::panels::project::select_all_command(app);
+                return app.session.execute(&cmd, params).map_err(|e| e.to_string());
+            }
+            "edit.paste" if !app.ui.project_panel.clipboard.is_empty() => {
+                let items: Vec<u64> =
+                    app.ui.project_panel.clipboard.iter().copied().filter(|i| app.session.project.item(filmcraft_project::ItemId(*i)).is_some()).collect();
+                if items.is_empty() {
+                    return Err("the copied project items no longer exist".into());
+                }
+                app.session.execute("project.select", json!({"items": items})).map_err(|e| e.to_string())?;
+                return app.session.execute("edit.duplicate", json!({"keepNames": true})).map_err(|e| e.to_string());
+            }
+            _ => {}
+        }
+    }
+    // Copy with an effect selected in Effect Controls copies the effect; Paste then puts it on the
+    // selected clips (Timeline or Effect Controls focused) until a clip is copied again.
+    if params.as_object().is_none_or(|o| o.is_empty()) {
+        let ec = app.ui.focused == PanelKind::EffectControls;
+        match id {
+            // selected keyframes win over the selected effect, as in Premiere
+            "edit.copy" if ec && !app.ui.keyframe_selection.is_empty() => {
+                let keys = serde_json::to_value(&app.ui.keyframe_selection).map_err(|e| e.to_string())?;
+                let r = app.session.execute("effects.copyKeyframes", json!({"keyframes": keys})).map_err(|e| e.to_string())?;
+                app.session.state.effect_clipboard = None;
+                return Ok(r);
+            }
+            "edit.copy" if ec && app.session.state.selected_effect.is_some() => {
+                let sel = app.session.state.selected_effect.clone();
+                let seq = app.session.active_sequence();
+                let effects = sel.as_ref().and_then(|e| seq.and_then(|q| q.find_item(e.clip)).map(|(_, it)| it.effects.clone())).unwrap_or_default();
+                let mut indices: Vec<usize> = sel.as_ref().and_then(|e| e.index(&effects)).into_iter().collect();
+                if sel.as_ref().is_some_and(|e| e.clip.0 == app.ui.effect_multi.0) {
+                    indices.extend(app.ui.effect_multi.1.iter().copied().filter(|i| *i < effects.len()));
+                }
+                // pasted in the order they are listed
+                indices.sort_unstable();
+                indices.dedup();
+                let r = app.session.execute("effects.copy", json!({"indices": indices})).map_err(|e| e.to_string())?;
+                app.session.state.keyframe_clipboard.clear();
+                return Ok(r);
+            }
+            // Delete in Effect Controls clears the selected keyframes, else the selected effects;
+            // never the clip itself (the app-wide Delete is the Timeline's Clear)
+            "edit.clear" | "edit.rippleDelete" if ec => {
+                if !app.ui.keyframe_selection.is_empty() {
+                    let keys = serde_json::to_value(&app.ui.keyframe_selection).map_err(|e| e.to_string())?;
+                    app.ui.keyframe_selection.clear();
+                    return app.session.execute("effects.deleteKeyframes", json!({"keyframes": keys})).map_err(|e| e.to_string());
+                }
+                let Some(sel) = app.session.state.selected_effect.clone() else { return Ok(Value::Null) };
+                let effects = app.session.active_sequence().and_then(|q| q.find_item(sel.clip)).map(|(_, it)| it.effects.clone()).unwrap_or_default();
+                let mut indices: Vec<usize> = sel.index(&effects).into_iter().collect();
+                if app.ui.effect_multi.0 == sel.clip.0 {
+                    indices.extend(app.ui.effect_multi.1.iter().copied());
+                }
+                app.ui.effect_multi.1.clear();
+                return app.session.execute("effects.removeMany", json!({"clip": sel.clip.0, "indices": indices})).map_err(|e| e.to_string());
+            }
+            "edit.copy" | "edit.cut" => {
+                app.session.state.effect_clipboard = None;
+                app.session.state.keyframe_clipboard.clear();
+            }
+            "edit.paste" if !app.session.state.keyframe_clipboard.is_empty() && !app.session.state.selection.is_empty() => {
+                return app.session.execute("effects.pasteKeyframes", json!({})).map_err(|e| e.to_string());
+            }
+            "edit.paste" if app.session.state.effect_clipboard.is_some() && !app.session.state.selection.is_empty() => {
+                return app.session.execute("effects.paste", json!({})).map_err(|e| e.to_string());
+            }
+            _ => {}
+        }
+    }
     if id == "edit.selectAll" && (crate::panels::graphics::select_all_edited_text(app) || crate::panels::effect_controls::select_all_keyframes(app)) {
         return Ok(Value::Null);
     }

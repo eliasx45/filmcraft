@@ -486,6 +486,10 @@ pub struct UiState {
     /// Effect Controls: the selected keyframes, highlighted in the keyframe lane (a click selects one).
     #[serde(default)]
     pub keyframe_selection: Vec<KeyframeRef>,
+    /// Effect Controls: effects added to the selection with Cmd/Shift-click (clip, effect
+    /// indices), besides the engine's `selected_effect`. Copy takes them all.
+    #[serde(default)]
+    pub effect_multi: (u64, Vec<usize>),
     /// Essential Sound sub-tab: "Edit" or "Browse".
     #[serde(default)]
     pub essential_sound_tab: String,
@@ -990,6 +994,7 @@ impl Default for UiState {
             failed_link: None,
             eyedropper: None,
             keyframe_selection: Vec::new(),
+            effect_multi: (0, Vec::new()),
             essential_sound_tab: "Edit".into(),
             tts: Default::default(),
             export: Default::default(),

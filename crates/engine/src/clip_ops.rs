@@ -89,6 +89,29 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
             can_paste_attributes,
             paste_attributes,
         ),
+        spec("effects.copy", "Copy Effect", &[], None, r#"{"clip":id?,"indices":[u64]?}"#, has_selected_effect, copy_effects),
+        spec("effects.paste", "Paste Effect", &[], None, r#"{"clips":[id]?,"scaleTimes":bool=true}"#, can_paste_effects, paste_effects),
+        spec(
+            "effects.copyKeyframes",
+            "Copy Keyframes",
+            &[],
+            None,
+            r#"{"keyframes":[{"clip":id,"effect":index,"param":str,"mask":n?,"time":mediaTicks}]}"#,
+            has_seq,
+            copy_keyframes,
+        ),
+        spec(
+            "effects.deleteKeyframes",
+            "Delete Keyframes",
+            &[],
+            None,
+            r#"{"keyframes":[{"clip":id,"effect":index,"param":str,"mask":n?,"time":mediaTicks}]}"#,
+            has_seq,
+            delete_keyframes,
+        ),
+        spec("effects.reorder", "Move Effect", &[], None, r#"{"clip":id,"from":index,"before":index?}"#, has_seq, reorder_effect),
+        spec("effects.removeMany", "Remove Effects", &[], None, r#"{"clip":id,"indices":[index]}"#, has_seq, remove_effects),
+        spec("effects.pasteKeyframes", "Paste Keyframes", &[], None, r#"{"clips":[id]?,"time":ticks?}"#, can_paste_keyframes, paste_keyframes),
         spec(
             "edit.removeAttributes",
             "Remove Attributes…",
@@ -1070,6 +1093,252 @@ fn paste_attributes(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(n)
     })?;
     Ok(json!({"clips": n}))
+}
+
+fn has_selected_effect(s: &Session) -> std::result::Result<(), String> {
+    if s.state.selected_effect.is_some() { Ok(()) } else { Err("select an effect in Effect Controls".into()) }
+}
+
+fn can_paste_effects(s: &Session) -> std::result::Result<(), String> {
+    has_selection(s)?;
+    if s.state.effect_clipboard.is_some() { Ok(()) } else { Err("copy an effect in Effect Controls first".into()) }
+}
+
+/// Copy Effect (Cmd+C in Effect Controls): the selected effect (or `indices` of `clip`) with the
+/// clip it came from, for `effects.paste`.
+fn copy_effects(s: &mut Session, p: &Value) -> Result<Value> {
+    let sel = s.state.selected_effect.clone();
+    let clip = crate::commands::clip_p(p, "clip").or(sel.as_ref().map(|e| e.clip)).ok_or_else(|| bad("effects.copy", "no effect selected"))?;
+    let seq = s.active_sequence().ok_or(EngineError::NoSequence)?;
+    let (tid, it) = seq.find_item(clip).ok_or_else(|| bad("effects.copy", "no such clip"))?;
+    let kind = seq.track(tid).map(|t| t.kind).unwrap_or_default();
+    let indices: Vec<usize> = match p.get("indices").and_then(Value::as_array) {
+        Some(a) => a.iter().filter_map(|v| v.as_u64().map(|i| i as usize)).filter(|i| *i < it.effects.len()).collect(),
+        None => sel.and_then(|e| e.index(&it.effects)).into_iter().collect(),
+    };
+    if indices.is_empty() {
+        return Err(bad("effects.copy", "no effect selected"));
+    }
+    let names: Vec<String> = indices.iter().filter_map(|i| it.effects.get(*i).map(|e| e.effect.clone())).collect();
+    s.state.effect_clipboard = Some((kind, it.clone(), indices));
+    Ok(json!({"effects": names}))
+}
+
+/// Paste Effect (Cmd+V after Copy Effect): fixed effects (Motion, Opacity, Volume…) replace the
+/// target's, other effects are added on top, keyframes retimed to the target as Paste Attributes
+/// does. Only clips on the same kind of track (video or audio) take them.
+fn paste_effects(s: &mut Session, p: &Value) -> Result<Value> {
+    let (kind, src, indices) = s.state.effect_clipboard.clone().ok_or_else(|| bad("effects.paste", "nothing copied"))?;
+    let scale = bool_p(p, "scaleTimes").unwrap_or(true);
+    let copied: Vec<filmcraft_project::EffectInstance> = indices.iter().filter_map(|i| src.effects.get(*i).cloned()).collect();
+    let targets = with_links(s, &clips_p(s, p));
+    let n = s.edit_sequence("Paste Effect", |q, _, _| {
+        let mut n = 0;
+        for c in &targets {
+            let Some((tid, _)) = q.find_item(*c) else { continue };
+            if q.track(tid).map(|t| t.kind).unwrap_or_default() != kind {
+                continue;
+            }
+            let Some((_, dst)) = q.find_item_mut(*c) else { continue };
+            let before = dst.clone();
+            for e in &copied {
+                let mut e = e.clone();
+                retime_effect(&mut e, &src, &before, scale);
+                let intrinsic = e.def().is_some_and(|d| d.intrinsic);
+                match dst.effects.iter_mut().find(|x| intrinsic && x.effect == e.effect) {
+                    Some(slot) => *slot = e,
+                    None => dst.effects.push(e),
+                }
+            }
+            if *dst != before {
+                n += 1;
+            }
+        }
+        Ok(n)
+    })?;
+    Ok(json!({"clips": n}))
+}
+
+fn can_paste_keyframes(s: &Session) -> std::result::Result<(), String> {
+    has_selection(s)?;
+    if s.state.keyframe_clipboard.is_empty() { Err("copy keyframes in Effect Controls first".into()) } else { Ok(()) }
+}
+
+/// The parameter a keyframe reference names: an effect parameter, or a mask's.
+fn key_param<'a>(e: &'a filmcraft_project::EffectInstance, param: &str, mask: Option<usize>) -> Option<&'a filmcraft_project::Param> {
+    match mask {
+        Some(m) => e.masks.get(m)?.param(param),
+        None => e.param(param),
+    }
+}
+
+/// Copy Keyframes (Cmd+C with keyframes selected in Effect Controls). Offsets are kept in
+/// timeline time, so a paste onto a clip at another speed keeps the spacing you see.
+fn copy_keyframes(s: &mut Session, p: &Value) -> Result<Value> {
+    let refs = p.get("keyframes").and_then(Value::as_array).cloned().unwrap_or_default();
+    let seq = s.active_sequence().ok_or(EngineError::NoSequence)?;
+    let mut found: Vec<(Tick, crate::CopiedKeyframe)> = Vec::new();
+    for r in refs.iter().take(100_000) {
+        let Some(clip) = r.get("clip").and_then(Value::as_u64).map(ClipId) else { continue };
+        let Some(idx) = r.get("effect").and_then(Value::as_u64).map(|i| i as usize) else { continue };
+        let Some(param) = r.get("param").and_then(Value::as_str) else { continue };
+        let mask = r.get("mask").and_then(Value::as_u64).map(|m| m as usize);
+        let Some(time) = r.get("time").and_then(Value::as_i64).map(Tick) else { continue };
+        let Some((_, it)) = seq.find_item(clip) else { continue };
+        let Some(e) = it.effects.get(idx) else { continue };
+        let Some(key) = key_param(e, param, mask).and_then(|pr| pr.keyframes.iter().find(|k| k.time == time)).cloned() else { continue };
+        let instance = it.effects.iter().take(idx).filter(|x| x.effect == e.effect).count();
+        // media time back to timeline time on this clip
+        let speed = if it.speed.is_finite() && it.speed != 0.0 { it.speed.abs() } else { 1.0 };
+        let sign = if it.reverse { -1.0 } else { 1.0 };
+        let tl = Tick(((time - it.source_in).0 as f64 * sign / speed).round() as i64);
+        found.push((tl, crate::CopiedKeyframe { effect: e.effect.clone(), instance, param: param.to_string(), mask, offset: Tick::ZERO, key }));
+    }
+    let first = found.iter().map(|(t, _)| *t).min().ok_or_else(|| bad("effects.copyKeyframes", "no keyframes found"))?;
+    let n = found.len();
+    s.state.keyframe_clipboard = found
+        .into_iter()
+        .map(|(t, mut k)| {
+            k.offset = t - first;
+            k
+        })
+        .collect();
+    Ok(json!({"keyframes": n}))
+}
+
+/// Paste Keyframes: the copied keyframes onto the selected clips' matching effects (same effect
+/// and instance; a clip without that effect is skipped), the earliest at the playhead (or `time`).
+fn paste_keyframes(s: &mut Session, p: &Value) -> Result<Value> {
+    let keys = s.state.keyframe_clipboard.clone();
+    let at = p.get("time").and_then(Value::as_i64).map(Tick).unwrap_or_else(|| s.playhead());
+    let targets = clips_p(s, p);
+    let n = s.edit_sequence("Paste Keyframes", |q, _, _| {
+        let mut n = 0;
+        for c in &targets {
+            let Some((_, it)) = q.find_item_mut(*c) else { continue };
+            let speed = if it.speed.is_finite() && it.speed != 0.0 { it.speed.abs() } else { 1.0 };
+            let sign = if it.reverse { -1.0 } else { 1.0 };
+            let base = it.moving_source_time_at(at.max(it.start).min(it.end()));
+            for k in &keys {
+                let media = base + Tick((k.offset.0 as f64 * speed * sign).round() as i64);
+                let idx = it.effects.iter().enumerate().filter(|(_, e)| e.effect == k.effect).nth(k.instance).map(|(i, _)| i);
+                let Some(e) = idx.and_then(|i| it.effects.get_mut(i)) else { continue };
+                let param = match k.mask {
+                    Some(m) => e.masks.get_mut(m).and_then(|mk| mk.param_mut(&k.param)),
+                    None => e.param_mut(&k.param),
+                };
+                let Some(param) = param else { continue };
+                param.put_keyframe(media, k.key.value.clone());
+                if let Some(slot) = param.keyframes.iter_mut().find(|x| x.time == media) {
+                    slot.interp = k.key.interp;
+                    slot.in_influence = k.key.in_influence;
+                    slot.out_influence = k.key.out_influence;
+                }
+                n += 1;
+            }
+        }
+        Ok(n)
+    })?;
+    Ok(json!({"keyframes": n}))
+}
+
+/// Delete the given keyframes (Delete in Effect Controls with keyframes selected), one undo step.
+fn delete_keyframes(s: &mut Session, p: &Value) -> Result<Value> {
+    let refs: Vec<(ClipId, usize, String, Option<usize>, Tick)> = p
+        .get("keyframes")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .take(100_000)
+                .filter_map(|r| {
+                    Some((
+                        ClipId(r.get("clip")?.as_u64()?),
+                        r.get("effect")?.as_u64()? as usize,
+                        r.get("param")?.as_str()?.to_string(),
+                        r.get("mask").and_then(Value::as_u64).map(|m| m as usize),
+                        Tick(r.get("time")?.as_i64()?),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let n = s.edit_sequence("Delete Keyframes", |q, _, _| {
+        let mut n = 0;
+        for (clip, idx, param, mask, time) in &refs {
+            let Some((_, it)) = q.find_item_mut(*clip) else { continue };
+            let Some(e) = it.effects.get_mut(*idx) else { continue };
+            let pr = match mask {
+                Some(m) => e.masks.get_mut(*m).and_then(|mk| mk.param_mut(param)),
+                None => e.param_mut(param),
+            };
+            if pr.is_some_and(|pr| pr.remove_keyframe_at(*time)) {
+                n += 1;
+            }
+        }
+        Ok(n)
+    })?;
+    Ok(json!({"deleted": n}))
+}
+
+/// Move Effect (drag in Effect Controls): effect `from` of `clip` goes in front of effect `before`
+/// (or last when `before` is absent), changing the order effects are applied in. Fixed effects
+/// (Motion, Opacity…) neither move nor are moved past: they stay first.
+fn reorder_effect(s: &mut Session, p: &Value) -> Result<Value> {
+    let clip = crate::commands::clip_p(p, "clip").ok_or_else(|| bad("effects.reorder", "need `clip`"))?;
+    let from = u64_p(p, "from").map(|i| i as usize).ok_or_else(|| bad("effects.reorder", "need `from`"))?;
+    let before = u64_p(p, "before").map(|i| i as usize);
+    let sel = s.state.selected_effect.clone();
+    let moved = s.edit_sequence("Move Effect", |q, _, _| {
+        let (_, it) = q.find_item_mut(clip).ok_or_else(|| bad("effects.reorder", "no such clip"))?;
+        let fixed = |e: &filmcraft_project::EffectInstance| e.def().is_none_or(|d| d.intrinsic);
+        let Some(e) = it.effects.get(from) else { return Err(bad("effects.reorder", "no such effect")) };
+        if fixed(e)
+            || before.is_some_and(|b| b == from || b == from + 1 || it.effects.get(b).is_none_or(fixed))
+            || (before.is_none() && from + 1 == it.effects.len())
+        {
+            return Ok(None);
+        }
+        let e = it.effects.remove(from);
+        let at = match before {
+            Some(b) if b > from => b - 1,
+            Some(b) => b,
+            None => it.effects.len(),
+        };
+        let at = at.min(it.effects.len());
+        it.effects.insert(at, e);
+        Ok(Some((at, it.effects.clone())))
+    })?;
+    let Some((at, effects)) = moved else { return Ok(json!({"moved": false})) };
+    // the selection follows the moved effect
+    if sel.is_some_and(|e| e.clip == clip) {
+        s.state.selected_effect = crate::EffectSel::of(clip, &effects, at);
+    }
+    Ok(json!({"moved": true, "index": at}))
+}
+
+/// Remove several effects of one clip (Delete in Effect Controls), one undo step. Fixed effects
+/// (Motion, Opacity, Volume…) stay, as they cannot be removed.
+fn remove_effects(s: &mut Session, p: &Value) -> Result<Value> {
+    let clip = crate::commands::clip_p(p, "clip").ok_or_else(|| bad("effects.removeMany", "need `clip`"))?;
+    let mut indices: Vec<usize> =
+        p.get("indices").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_u64().map(|i| i as usize)).collect()).unwrap_or_default();
+    indices.sort_unstable_by(|a, b| b.cmp(a));
+    indices.dedup();
+    let n = s.edit_sequence("Remove Effects", |q, _, _| {
+        let (_, it) = q.find_item_mut(clip).ok_or_else(|| bad("effects.removeMany", "no such clip"))?;
+        let mut n = 0;
+        for i in indices {
+            if it.effects.get(i).is_some_and(|e| e.def().is_some_and(|d| !d.intrinsic)) {
+                it.effects.remove(i);
+                n += 1;
+            }
+        }
+        Ok(n)
+    })?;
+    if n > 0 {
+        s.state.selected_effect = None;
+    }
+    Ok(json!({"removed": n}))
 }
 
 fn remove_attributes(s: &mut Session, p: &Value) -> Result<Value> {

@@ -282,3 +282,19 @@ fn trim_delta_stops_at_the_end_of_the_media() {
     let back = commands::trim_delta(&s, clip, filmcraft_edit::Edge::Out, filmcraft_edit::TrimMode::Regular, -small).unwrap();
     assert_eq!(back, -small, "a trim within the media is not clamped");
 }
+
+/// Dragging an edge of one of several selected clips trims that edge of all of them, by one delta
+/// and as one Undo (it used to trim only the clip under the pointer).
+#[test]
+fn trim_with_clips_trims_every_selected_clip() {
+    let mut s = demo();
+    let clips = v1(&s);
+    let (a, b) = (clips[0], clips[1]);
+    let six = s.sequence_rate().tick_of(6);
+    s.execute("timeline.trim", json!({"clip": a.0, "clips": [b.0], "edge": "in", "mode": "regular", "deltaFrames": 6})).unwrap();
+    let q = s.active_sequence().unwrap();
+    assert_eq!(q.find_item(ClipId(a.0)).unwrap().1.start, a.1 + six, "the grabbed clip is trimmed");
+    assert_eq!(q.find_item(ClipId(b.0)).unwrap().1.start, b.1 + six, "the other selected clip is trimmed too");
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(v1(&s), clips, "one Undo restores both");
+}

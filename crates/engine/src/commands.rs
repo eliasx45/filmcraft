@@ -115,6 +115,15 @@ fn has_previews(s: &Session) -> std::result::Result<(), String> {
     has_seq(s)?;
     if s.previews.count() == 0 { Err("there are no render files".into()) } else { Ok(()) }
 }
+/// The bin that directly holds `item` (None for the root or an unknown item).
+fn bin_holding(bin: &filmcraft_project::Bin, item: ItemId) -> Option<filmcraft_project::BinId> {
+    bin.children.iter().find_map(|c| match c {
+        filmcraft_project::BinEntry::Item(i) if *i == item => Some(bin.id),
+        filmcraft_project::BinEntry::Bin(b) => bin_holding(b, item),
+        filmcraft_project::BinEntry::Item(_) => None,
+    })
+}
+
 pub(crate) fn has_project_selection(s: &Session) -> std::result::Result<(), String> {
     if s.state.project_selection.is_empty() { Err("select an item in the Project panel".into()) } else { Ok(()) }
 }
@@ -645,12 +654,31 @@ fn clamp_trim_linked(q: &filmcraft_project::Sequence, clips: &[ClipId], edge: Ed
 /// trim drag shows this, so the edge stops at the end of the media or the neighbouring clip
 /// instead of following the pointer past it (#653).
 pub fn trim_delta(s: &Session, clip: ClipId, edge: Edge, mode: TrimMode, delta: Tick) -> Result<Tick> {
+    trim_group_delta(s, clip, &[], edge, mode, delta)
+}
+
+/// [`trim_delta`] for a regular trim that also moves the same edge of `others` (the rest of a
+/// multi-clip selection, as `timeline.trim`'s `clips`): the delta every clip can take.
+pub fn trim_group_delta(s: &Session, clip: ClipId, others: &[ClipId], edge: Edge, mode: TrimMode, delta: Tick) -> Result<Tick> {
     let q = s.active_sequence().ok_or(EngineError::NoSequence)?;
     let durations = |id: ItemId| crate::media_duration(&s.project, &s.media, id);
     let starts = |id: ItemId| crate::media_start(&s.project, id);
     let mut next = s.project.next_id;
     let ctx = edit::EditCtx { next_id: &mut next, media_duration: &durations, media_start: &starts, min_duration: q.settings.frame_rate.frame_duration() };
-    clamp_trim_linked(q, &with_links(s, &[clip]), edge, mode, delta, &ctx)
+    clamp_trim_linked(q, &trim_clips(s, clip, others, mode), edge, mode, delta, &ctx)
+}
+
+/// The clips a trim of `clip` moves: it and its links, plus `others` (and their links) when the
+/// trim is a regular one. A ripple trim stays on the one edit point.
+fn trim_clips(s: &Session, clip: ClipId, others: &[ClipId], mode: TrimMode) -> Vec<ClipId> {
+    let mut ids = vec![clip];
+    if mode == TrimMode::Regular {
+        ids.extend(others.iter().copied().filter(|o| *o != clip));
+    }
+    let mut out = with_links(s, &ids);
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|c| seen.insert(*c));
+    out
 }
 
 /// Sequence settings matching a media clip (New Sequence From Clip, New Sequence from an item):
@@ -1773,13 +1801,19 @@ fn build() -> Vec<CommandSpec> {
             s.state.gap_selection = None;
             Ok(Value::Null)
         }),
-        cmd!("edit.duplicate", "Duplicate", ["Edit"], Some("Cmd+Shift+/"), "{}", has_project_selection, |s, _| {
+        cmd!("edit.duplicate", "Duplicate", ["Edit"], Some("Cmd+Shift+/"), r#"{"keepNames":bool?}"#, has_project_selection, |s, p| {
             let sel = s.state.project_selection.clone();
-            let ids = s.edit("Duplicate", |p, st| {
+            // Paste in the Project panel keeps the names; Duplicate adds " Copy"
+            let keep = bool_p(p, "keepNames").unwrap_or(false);
+            let ids = s.edit(if keep { "Paste" } else { "Duplicate" }, |p, st| {
                 let mut out = Vec::new();
                 for id in sel {
                     if let Some(it) = p.item(id).cloned() {
-                        let nid = p.add_item(&format!("{} Copy", it.name), it.label, it.kind.clone(), None);
+                        // the copy lands in the original's bin (a sequence copy is a separate sequence:
+                        // the item owns its Sequence and edits copy-on-write)
+                        let bin = bin_holding(&p.root, id);
+                        let name = if keep { it.name.clone() } else { format!("{} Copy", it.name) };
+                        let nid = p.add_item(&name, it.label, it.kind.clone(), bin);
                         out.push(nid);
                     }
                 }
@@ -2665,7 +2699,7 @@ fn build() -> Vec<CommandSpec> {
             "Trim Edit",
             [],
             None,
-            r#"{"clip":id,"edge":"in|out","mode":"regular|ripple","delta":ticks|"deltaFrames":i64}"#,
+            r#"{"clip":id,"clips":[id]?,"edge":"in|out","mode":"regular|ripple","delta":ticks|"deltaFrames":i64}"#,
             has_seq,
             |s, p| {
                 let c = clip_p(p, "clip").ok_or_else(|| bad("timeline.trim", "need `clip`"))?;
@@ -2677,7 +2711,10 @@ fn build() -> Vec<CommandSpec> {
                     .map(Tick)
                     .or_else(|| p.get("deltaFrames").and_then(Value::as_i64).map(|f| s.sequence_rate().tick_of(f)))
                     .unwrap_or_default();
-                let clips = with_links(s, &[c]);
+                // a regular trim also moves the same edge of `clips` (a multi-clip selection), by one delta
+                let others: Vec<ClipId> =
+                    p.get("clips").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(ClipId).collect()).unwrap_or_default();
+                let clips = trim_clips(s, c, &others, mode);
                 let applied = s.edit_sequence(if mode == TrimMode::Ripple { "Ripple Trim" } else { "Trim" }, |q, ctx, st| {
                     if q.find_item(c).is_some_and(|(t, _)| q.track(t).is_some_and(|tr| tr.locked)) {
                         return Err(edit::EditError::Locked.into());

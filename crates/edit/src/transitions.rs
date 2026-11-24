@@ -154,12 +154,11 @@ pub fn set_span(seq: &mut Sequence, id: TransitionId, start: Tick, duration: Tic
 }
 
 /// Where dragging a transition by `delta` in the Timeline puts it, as `(start, duration)`. Its
-/// middle (`edge` None) slides it over the cut. An end trims that end only (Premiere shows the
-/// Trim-In / Trim-Out icon there): the other end stays, whatever the alignment, so a Center at
-/// Cut transition becomes Custom Start. (A typed duration, in Effect Controls or Set Transition
-/// Duration, follows the alignment instead: see [`start_for`].) A fade to or from nothing keeps
-/// its clip-edge end, and does not slide. Always clamped to where it may be ([`bounds`], over the
-/// cut, at least one `frame`). `None` when its clips are gone.
+/// middle (`edge` None) slides it over the cut. An end of a Center at Cut transition moves both
+/// ends equally, so it stays centred on the cut (asked for: re-centring it after every resize was
+/// a chore). Otherwise an end trims that end only and the other stays. A fade to or from nothing
+/// keeps its clip-edge end, and does not slide. Always clamped to where it may be ([`bounds`],
+/// over the cut, at least one `frame`). `None` when its clips are gone.
 pub fn drag_span(track: &Track, tr: &Transition, edge: Option<Edge>, delta: Tick, frame: Tick) -> Option<(Tick, Tick)> {
     let (lo, cut, hi) = bounds(track, tr)?;
     let frame = frame.max(Tick(1));
@@ -173,12 +172,21 @@ pub fn drag_span(track: &Track, tr: &Transition, edge: Option<Edge>, delta: Tick
             if min_s > max_s { unchanged } else { Some(((s0 + delta).clamp(min_s, max_s), d0)) }
         }
         Some(Edge::In) if tr.from.is_none() => unchanged,
+        Some(Edge::Out) if tr.to.is_none() => unchanged,
+        Some(edge) if alignment(tr, cut, frame) == Alignment::Center => {
+            // `grow`: how far each end moves out; dragging the In edge left grows it
+            let grow = if edge == Edge::In { Tick(delta.0.saturating_neg()) } else { delta };
+            // whole frames each side, keeping at least one frame and inside the clips
+            let shrink = Tick(d0.0.saturating_sub(frame.0) / 2 / frame.0 * frame.0);
+            let room = (s0 - lo).min(hi - e0).max(Tick::ZERO);
+            let grow = grow.clamp(Tick(shrink.0.saturating_neg()), room);
+            Some((s0 - grow, d0 + grow + grow))
+        }
         Some(Edge::In) => {
             let max_s = cut.min(e0 - frame).max(lo);
             let st = (s0 + delta).clamp(lo, max_s);
             Some((st, e0 - st))
         }
-        Some(Edge::Out) if tr.to.is_none() => unchanged,
         Some(Edge::Out) => {
             let min_e = cut.max(s0 + frame).min(hi);
             let en = (e0 + delta).clamp(min_e, hi);
@@ -350,12 +358,18 @@ mod tests {
     #[test]
     fn dragging_a_transition() {
         let mut q = seq();
-        // centred (36..60 over the cut at 48): an end trims that end only, the other stays
-        assert_eq!(drag(&q, 1, Some(Edge::In), -4), (32, 28));
-        assert_eq!(drag(&q, 1, Some(Edge::Out), -10), (36, 14));
-        assert_eq!(drag(&q, 1, Some(Edge::Out), -100), (36, 12), "the end stops at the cut");
-        assert_eq!(drag(&q, 1, Some(Edge::Out), 100), (36, 60), "and at the incoming clip's end");
-        assert_eq!(drag(&q, 1, Some(Edge::In), -100), (0, 60), "the start at the outgoing clip's start");
+        // centred (36..60 over the cut at 48): an end moves both ends, so it stays centred
+        assert_eq!(drag(&q, 1, Some(Edge::In), -4), (32, 32));
+        assert_eq!(drag(&q, 1, Some(Edge::In), 4), (40, 16));
+        assert_eq!(drag(&q, 1, Some(Edge::Out), -10), (46, 4));
+        assert_eq!(drag(&q, 1, Some(Edge::Out), -100), (47, 2), "it keeps a frame each side of the cut");
+        assert_eq!(drag(&q, 1, Some(Edge::Out), 100), (0, 96), "and stops when an end reaches its clip's edge");
+        assert_eq!(drag(&q, 1, Some(Edge::In), -100), (0, 96));
+        // an odd centred duration (half a frame off the cut) stays centred too
+        set_span(&mut q, TransitionId(1), f(42), f(13), f(1), f(1)).unwrap();
+        assert_eq!(drag(&q, 1, Some(Edge::Out), 2), (40, 17));
+        assert_eq!(drag(&q, 1, Some(Edge::In), 100), (48, 1));
+        set_span(&mut q, TransitionId(1), f(36), f(24), f(1), f(1)).unwrap();
         // the middle slides it, staying over the cut and inside the clips
         assert_eq!(drag(&q, 1, None, 5), (41, 24));
         assert_eq!(drag(&q, 1, None, 100), (48, 24));
