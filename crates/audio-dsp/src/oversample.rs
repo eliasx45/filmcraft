@@ -1,12 +1,18 @@
 //! Polyphase FIR interpolator used for true-peak estimation (BS.1770-4 Annex 2 style).
 //!
 //! The prototype is a Kaiser-windowed sinc low-pass (cut-off at the original Nyquist) split into
-//! `factor` phases of [`TAPS_PER_PHASE`] taps; each phase is normalised to unity DC gain.
+//! `factor` phases of `T` taps ([`TAPS_PER_PHASE`] unless asked otherwise); each phase is
+//! normalised to unity DC gain. The loudness meter uses the default 16 taps; the true-peak
+//! limiter uses the sharper [`LIMITER_TAPS`], whose narrower transition band keeps it from
+//! under-reading content near Nyquist (clipped or noisy transients) the way 16 taps do.
 
 use std::f64::consts::PI;
 
-/// Taps per polyphase branch.
+/// Taps per polyphase branch of the loudness meter's interpolator.
 pub const TAPS_PER_PHASE: usize = 16;
+
+/// Taps per polyphase branch of the true-peak limiter's detector.
+pub const LIMITER_TAPS: usize = 32;
 
 /// Oversampling factor giving an effective rate of at least 176.4 kHz (4× at 44.1/48 kHz,
 /// 2× at 88.2/96 kHz, 1× above), as recommended by BS.1770-4 for true-peak metering.
@@ -34,18 +40,19 @@ fn bessel_i0(x: f64) -> f64 {
     sum
 }
 
-/// Polyphase coefficient bank shared by all channels.
+/// Polyphase coefficient bank shared by all channels: `factor` phases of `T` taps.
 #[derive(Clone, Debug)]
-pub struct PolyphaseBank {
+pub struct PolyphaseBank<const T: usize = TAPS_PER_PHASE> {
     factor: usize,
-    /// `coeffs[p * TAPS_PER_PHASE + j]` multiplies `x[n - j]` for output phase `p`.
+    /// `coeffs[p * T + j]` multiplies `x[n - j]` for output phase `p`.
     coeffs: Vec<f32>,
 }
 
-impl PolyphaseBank {
+impl<const T: usize> PolyphaseBank<T> {
     pub fn new(factor: usize) -> Self {
+        const { assert!(T > 0 && T.is_multiple_of(8), "taps per phase must be a positive multiple of 8") };
         let factor = factor.max(1);
-        let len = factor * TAPS_PER_PHASE;
+        let len = factor * T;
         let centre = (len - 1) as f64 / 2.0;
         let beta = 8.0;
         let i0b = bessel_i0(beta);
@@ -60,9 +67,9 @@ impl PolyphaseBank {
             .collect();
         let mut coeffs = vec![0.0f32; len];
         for p in 0..factor {
-            let sum: f64 = (0..TAPS_PER_PHASE).map(|j| proto[p + factor * j]).sum();
-            for j in 0..TAPS_PER_PHASE {
-                coeffs[p * TAPS_PER_PHASE + j] = (proto[p + factor * j] / sum) as f32;
+            let sum: f64 = (0..T).map(|j| proto[p + factor * j]).sum();
+            for j in 0..T {
+                coeffs[p * T + j] = (proto[p + factor * j] / sum) as f32;
             }
         }
         PolyphaseBank { factor, coeffs }
@@ -70,25 +77,25 @@ impl PolyphaseBank {
     /// Approximate delay (in input samples) between an input sample and the interpolated
     /// values around it.
     pub fn delay(&self) -> usize {
-        TAPS_PER_PHASE / 2
+        T / 2
     }
 }
 
-/// Per-channel interpolator history.
+/// Per-channel interpolator history for a bank of `T` taps per phase.
 #[derive(Clone, Debug)]
-pub struct Interpolator {
-    /// Double-written ring so a contiguous window of TAPS_PER_PHASE is always available.
-    hist: [f32; 2 * TAPS_PER_PHASE],
+pub struct Interpolator<const T: usize = TAPS_PER_PHASE> {
+    /// Double-written ring (two halves of `T`) so a contiguous window of `T` is always available.
+    hist: [[f32; T]; 2],
     pos: usize,
 }
 
-impl Default for Interpolator {
+impl<const T: usize> Default for Interpolator<T> {
     fn default() -> Self {
-        Interpolator { hist: [0.0; 2 * TAPS_PER_PHASE], pos: 0 }
+        Interpolator { hist: [[0.0; T]; 2], pos: 0 }
     }
 }
 
-impl Interpolator {
+impl<const T: usize> Interpolator<T> {
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -96,17 +103,22 @@ impl Interpolator {
     /// Push one input sample; returns the maximum absolute value of the `factor` interpolated
     /// output samples produced for it.
     #[inline]
-    pub fn push_peak(&mut self, bank: &PolyphaseBank, x: f32) -> f32 {
+    pub fn push_peak(&mut self, bank: &PolyphaseBank<T>, x: f32) -> f32 {
         if bank.factor == 1 {
             return x.abs();
         }
-        // Newest sample at window[TAPS-1-0]... store so that window[j] = x[n - j].
-        self.pos = if self.pos == 0 { TAPS_PER_PHASE - 1 } else { self.pos - 1 };
-        self.hist[self.pos] = x;
-        self.hist[self.pos + TAPS_PER_PHASE] = x;
-        let win = &self.hist[self.pos..self.pos + TAPS_PER_PHASE];
+        // Newest sample at window[0]: store so that window[j] = x[n - j].
+        self.pos = if self.pos == 0 { T - 1 } else { self.pos - 1 };
+        let hist = self.hist.as_flattened_mut();
+        if let Some(v) = hist.get_mut(self.pos) {
+            *v = x;
+        }
+        if let Some(v) = hist.get_mut(self.pos + T) {
+            *v = x;
+        }
+        let Some(win) = self.hist.as_flattened().get(self.pos..self.pos + T) else { return x.abs() };
         let mut peak = 0.0f32;
-        for c in bank.coeffs.as_chunks::<TAPS_PER_PHASE>().0 {
+        for c in bank.coeffs.as_chunks::<T>().0 {
             peak = peak.max(dot(c, win).abs());
         }
         peak
@@ -116,7 +128,7 @@ impl Interpolator {
 /// Dot product of one phase with the window. Eight partial sums (instead of one sequential sum)
 /// let the compiler vectorise it; the result differs from the sequential sum only by rounding.
 #[inline(always)]
-fn dot(c: &[f32; TAPS_PER_PHASE], win: &[f32]) -> f32 {
+fn dot<const T: usize>(c: &[f32; T], win: &[f32]) -> f32 {
     let mut acc = [0.0f32; 8];
     for (cc, ww) in c.as_chunks::<8>().0.iter().zip(win.as_chunks::<8>().0) {
         for ((a, &ci), &wi) in acc.iter_mut().zip(cc).zip(ww) {
@@ -132,13 +144,13 @@ mod tests {
 
     #[test]
     fn phases_have_unity_dc_and_interpolate_sines() {
-        let bank = PolyphaseBank::new(4);
+        let bank = PolyphaseBank::<TAPS_PER_PHASE>::new(4);
         for p in 0..4 {
             let s: f32 = bank.coeffs[p * TAPS_PER_PHASE..(p + 1) * TAPS_PER_PHASE].iter().sum();
             assert!((s - 1.0).abs() < 1e-5);
         }
         // Sine at fs/4 with 45° phase: samples at ±0.707, true peak 1.0.
-        let mut ip = Interpolator::default();
+        let mut ip = Interpolator::<TAPS_PER_PHASE>::default();
         let mut peak = 0.0f32;
         for n in 0..400 {
             let x = (std::f64::consts::FRAC_PI_2 * n as f64 + std::f64::consts::FRAC_PI_4).sin() as f32;
@@ -153,9 +165,9 @@ mod tests {
     /// The previous sequential-sum interpolator.
     fn push_peak_reference(ip: &mut Interpolator, bank: &PolyphaseBank, x: f32) -> f32 {
         ip.pos = if ip.pos == 0 { TAPS_PER_PHASE - 1 } else { ip.pos - 1 };
-        ip.hist[ip.pos] = x;
-        ip.hist[ip.pos + TAPS_PER_PHASE] = x;
-        let win = &ip.hist[ip.pos..ip.pos + TAPS_PER_PHASE];
+        ip.hist.as_flattened_mut()[ip.pos] = x;
+        ip.hist.as_flattened_mut()[ip.pos + TAPS_PER_PHASE] = x;
+        let win = &ip.hist.as_flattened()[ip.pos..ip.pos + TAPS_PER_PHASE];
         let mut peak = 0.0f32;
         for p in 0..bank.factor {
             let c = &bank.coeffs[p * TAPS_PER_PHASE..(p + 1) * TAPS_PER_PHASE];
@@ -174,9 +186,9 @@ mod tests {
         }
         let (mut max_abs, mut max_rel, mut max_db) = (0.0f32, 0.0f32, 0.0f64);
         for factor in [2, 4] {
-            let bank = PolyphaseBank::new(factor);
+            let bank = PolyphaseBank::<TAPS_PER_PHASE>::new(factor);
             for x in &signals {
-                let (mut a, mut b) = (Interpolator::default(), Interpolator::default());
+                let (mut a, mut b) = (Interpolator::<TAPS_PER_PHASE>::default(), Interpolator::<TAPS_PER_PHASE>::default());
                 let (mut pa, mut pb) = (0.0f32, 0.0f32);
                 for &v in x {
                     let (ya, yb) = (a.push_peak(&bank, v), push_peak_reference(&mut b, &bank, v));

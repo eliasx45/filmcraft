@@ -4,7 +4,7 @@
 //! not shift. Gain computers work in dB; attack/release are one-pole smoothers on the gain.
 
 use super::util::{coef, lin_db};
-use crate::oversample::{Interpolator, PolyphaseBank, true_peak_factor};
+use crate::oversample::{Interpolator, LIMITER_TAPS, PolyphaseBank, true_peak_factor};
 use crate::{AudioEffect, ParamSpec, ParamValues, Smoothed, Unit, block_len, db_to_gain, param_plumbing};
 use std::collections::VecDeque;
 
@@ -248,6 +248,12 @@ impl AudioEffect for Gate {
 /// window with a sliding minimum, released with a one-pole, and then smoothed with a moving
 /// average exactly as long as the look-ahead, so the gain has reached its target when the peak
 /// leaves the delay line. A final clip at the ceiling guarantees the sample peak never exceeds it.
+///
+/// True-peak detection oversamples twice as far as the BS.1770 meter (8× at 44.1/48 kHz) with
+/// [`LIMITER_TAPS`]-tap phases, and limits to [`Limiter::TRUE_PEAK_GUARD_DB`] under the ceiling: a
+/// 4× / 16-tap detector under-reads near-Nyquist content (clipped or noisy transients) by up to
+/// 0.7 dB, so the reconstructed peak of the output went over the ceiling as a BS.1770 meter reads
+/// it.
 pub struct Limiter {
     pv: ParamValues,
     sr: f32,
@@ -258,8 +264,8 @@ pub struct Limiter {
     /// Look-ahead (samples) and detector alignment delay.
     look: usize,
     det_delay: usize,
-    bank: PolyphaseBank,
-    interp: Vec<Interpolator>,
+    bank: PolyphaseBank<LIMITER_TAPS>,
+    interp: Vec<Interpolator<LIMITER_TAPS>>,
     /// Per-channel delay line (ring), length `look + det_delay + 1`.
     delay: Vec<Vec<f32>>,
     wpos: usize,
@@ -283,10 +289,14 @@ impl Limiter {
     ];
     /// Fixed look-ahead time.
     pub const LOOKAHEAD_MS: f32 = 5.0;
+    /// With True Peak on, the reconstructed peak is held this far under the ceiling: the margin
+    /// that covers the detector's own reading error, so a BS.1770 true-peak meter reads the output
+    /// at or under the ceiling.
+    pub const TRUE_PEAK_GUARD_DB: f32 = 0.1;
 
     pub fn new(sample_rate: f32, channels: usize) -> Self {
         let channels = channels.max(1);
-        let bank = PolyphaseBank::new(true_peak_factor(sample_rate as f64).max(2));
+        let bank = PolyphaseBank::new((2 * true_peak_factor(sample_rate as f64)).max(2));
         let look = ((Self::LOOKAHEAD_MS * 0.001 * sample_rate).round() as usize).max(1);
         let det_delay = bank.delay();
         let dlen = look + det_delay + 1;
@@ -354,6 +364,8 @@ impl AudioEffect for Limiter {
         let nch = channels.len().min(self.delay.len());
         let dlen = self.delay[0].len();
         let window = (self.look + 1) as u64;
+        // what the detector may read: the ceiling, less the guard band when it reads true peaks
+        let target = if self.true_peak { self.ceiling * db_to_gain(-Self::TRUE_PEAK_GUARD_DB) } else { self.ceiling };
         let mut last_g = None;
         for i in 0..n {
             let g_in = self.in_gain.tick();
@@ -367,7 +379,7 @@ impl AudioEffect for Limiter {
                 let tp = if self.true_peak { self.interp[ch].push_peak(&self.bank, x) } else { 0.0 };
                 det = det.max(aligned.max(tp));
             }
-            let greq = if det > self.ceiling { self.ceiling / det } else { 1.0 };
+            let greq = if det > target { target / det } else { 1.0 };
             // Sliding minimum over the last `window` values.
             while let Some(&(_, v)) = self.minq.back() {
                 if v >= greq {
@@ -528,6 +540,47 @@ mod tests {
                 m.process(&[&all_l, &all_r]);
                 assert!(m.true_peak_dbtp() < -1.0 + 0.6, "TP {}", m.true_peak_dbtp());
             }
+        }
+    }
+
+    /// True peak (dBTP) as a BS.1770 meter with a sharp reconstruction filter reads it (4×, 32-tap
+    /// phases: within 0.1 dB of ffmpeg's `ebur128=peak=true` on these signals).
+    fn meter_dbtp(x: &[f32]) -> f32 {
+        let bank = PolyphaseBank::<32>::new(4);
+        let mut ip = Interpolator::<32>::default();
+        lin_db(x.iter().fold(0.0f32, |m, &v| m.max(ip.push_peak(&bank, v))))
+    }
+
+    #[test]
+    fn limiter_true_peak_stays_under_ceiling_on_broadband_transients() {
+        // Hard Limiter at −0.2 dB with input boost, as on 1,434 of his clips: clipped noise bursts
+        // and a full-scale fs/4 tone have reconstructed peaks well above their samples. The old
+        // 4× / 16-tap detector let them out up to 0.7 dB over the ceiling.
+        let mut rng = Rng::new(11);
+        let n = 3 * SR as usize;
+        let mut x = vec![0.0f32; n];
+        for b in 0..30 {
+            let at = (b * n / 31) + (rng.next_u64() % 2000) as usize;
+            for k in 0..800.min(n - at) {
+                x[at + k] += (rng.uniform() * 1.2).clamp(-1.0, 1.0) * (-(k as f32) / 150.0).exp();
+            }
+        }
+        for (i, v) in x.iter_mut().enumerate().skip(2 * SR as usize).take(SR as usize / 4) {
+            *v = (std::f32::consts::FRAC_PI_2 * i as f32 + std::f32::consts::FRAC_PI_4).sin() * 0.5;
+        }
+        for boost in [6.0, 12.0] {
+            let mut lim = Limiter::new(SR, 1);
+            lim.set_param("ceiling", -0.2);
+            lim.set_param("input_gain", boost);
+            lim.reset();
+            let mut y = x.clone();
+            for block in y.chunks_mut(512) {
+                lim.process(&mut [block]);
+            }
+            let tp = meter_dbtp(&y);
+            assert!(tp <= -0.2 + 0.02, "boost {boost} dB: true peak {tp:.3} dBTP over the −0.2 dB ceiling");
+            // and it is still a limiter, not a fader: the loudest peaks sit near the ceiling
+            assert!(tp > -0.6, "boost {boost} dB: true peak {tp:.3} dBTP");
         }
     }
 
