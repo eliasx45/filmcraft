@@ -230,7 +230,7 @@ fn transition_duration_is_clamped_to_what_the_cut_supports() {
     };
     let (_, planned) = preview_transition(&s, &json!({"effect": "cross_dissolve", "clip": last.0, "edge": "out", "frames": 9999}), TrackKind::Video).unwrap();
     assert_eq!(planned.duration, last_duration, "a one-sided fade is clamped to its clip");
-    let items = s.active_sequence().unwrap().track(track).unwrap().items.clone();
+    let items = s.active_sequence().unwrap().track(track).unwrap().items.to_vec();
     let last = items.last().unwrap();
     assert_eq!(planned.start + planned.duration, last.end());
 

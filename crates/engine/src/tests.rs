@@ -1368,12 +1368,23 @@ fn applying_a_transition_respects_the_alignment() {
     for (align, want_start, want_align) in [
         ("start", cut, filmcraft_project::TransitionAlign::StartAtCut),
         ("end", cut - dur, filmcraft_project::TransitionAlign::EndAtCut),
-        ("center", rate.snap(cut - dur.mul_ratio(1, 2)), filmcraft_project::TransitionAlign::CenterAtCut),
+        (
+            "center",
+            filmcraft_edit::transitions::centred_start(cut, dur, rate.frame_duration(), |t| rate.snap(t)),
+            filmcraft_project::TransitionAlign::CenterAtCut,
+        ),
     ] {
         let t = apply(&mut s, align);
         assert_eq!((t.start, t.duration, t.align), (want_start, dur, want_align), "{align}");
         s.execute("edit.undo", json!({})).unwrap();
     }
+    // an odd number of frames centred on the cut: the odd frame goes after it, as in Premiere
+    // (a 3-frame crossfade starts 1 frame before the cut)
+    let r = s.execute("sequence.applyVideoTransition", json!({"clip": clip.0, "edge": "in", "align": "center", "frames": 3})).unwrap();
+    let id = r["transition"].as_u64().unwrap();
+    let t = s.active_sequence().unwrap().all_tracks().flat_map(|t| t.transitions.iter()).find(|x| x.id.0 == id).unwrap().clone();
+    assert_eq!((t.start, t.end()), (cut - rate.frame_duration(), cut + rate.tick_of(2)), "1 frame before, 2 after");
+    s.execute("edit.undo", json!({})).unwrap();
     // a bad alignment is refused, and nothing is applied
     let before = (*s.project).clone();
     assert!(s.execute("sequence.applyVideoTransition", json!({"clip": clip.0, "edge": "in", "align": "middle"})).is_err());

@@ -856,13 +856,14 @@ pub(crate) fn unlink_clips(q: &mut filmcraft_project::Sequence, clips: &[ClipId]
             *n = n.saturating_add(1);
         }
     }
+    let loses = |i: &filmcraft_project::TrackItem| i.link.is_some_and(|l| links.contains(&l) || members.get(&l).is_some_and(|n| *n < 2));
     for t in q.all_tracks_mut() {
-        for i in &mut t.items {
-            if let Some(l) = i.link
-                && (links.contains(&l) || members.get(&l).is_some_and(|n| *n < 2))
-            {
-                i.link = None;
-            }
+        // only tracks with a link to clear are changed (and copied)
+        if !t.items.iter().any(loses) {
+            continue;
+        }
+        for i in t.items.iter_mut().filter(|i| loses(i)) {
+            i.link = None;
         }
     }
 }
@@ -5266,7 +5267,7 @@ pub fn preview_transition(s: &Session, p: &Value, kind: TrackKind) -> Result<(Tr
         match align {
             edit::transitions::Alignment::Start => (cut, TransitionAlign::StartAtCut),
             edit::transitions::Alignment::End => (cut - dur, TransitionAlign::EndAtCut),
-            _ => (cut - dur.mul_ratio(1, 2), TransitionAlign::CenterAtCut),
+            _ => (edit::transitions::centred_start(cut, dur, rate.frame_duration(), |t| rate.snap(t)), TransitionAlign::CenterAtCut),
         }
     } else if to.is_some() {
         (cut, TransitionAlign::StartAtCut)

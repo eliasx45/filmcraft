@@ -1107,6 +1107,32 @@ fn label_presets_import_export_and_delete() {
     assert!(s.execute("labels.deletePreset", json!({"name": "Team"})).is_err());
 }
 
+/// Agents pick a label colour preset the way Settings ▸ Labels does: the labels take its names and
+/// colours, the label defaults stay, the choice is saved, and an unknown name changes nothing.
+#[test]
+fn label_presets_apply_by_name_and_are_saved() {
+    let dir = tmp_dir("label-presets-apply");
+    let prefs = dir.join("preferences.json");
+    let mut s = Session { prefs_path: Some(prefs.clone()), ..Session::default() };
+    let src = dir.join("editor.json");
+    std::fs::write(&src, preset_json("Editor", 16, "#3e0aae")).unwrap();
+    s.execute("labels.importPreset", json!({"path": src.to_string_lossy()})).unwrap();
+    let defaults = s.prefs.labels.defaults.clone();
+    let before = s.prefs.labels.clone();
+    assert!(s.execute("labels.applyPreset", json!({"name": "Nobody"})).is_err());
+    assert_eq!(s.prefs.labels, before, "an unknown preset changes nothing");
+    let r = s.execute("labels.applyPreset", json!({"name": "editor"})).unwrap();
+    assert_eq!(r["selected"], "Editor");
+    assert_eq!(s.prefs.labels.rgb(Label::Violet), [0x3e, 0x0a, 0xae]);
+    assert_ne!(s.prefs.labels.rgb(Label::Violet), before.rgb(Label::Violet));
+    assert_eq!(s.prefs.labels.defaults, defaults, "the label defaults stay");
+    let saved = std::fs::read_to_string(&prefs).unwrap();
+    assert!(saved.contains("#3e0aae"), "the preferences file has the preset's colours");
+    // and back to a built-in one
+    s.execute("labels.applyPreset", json!({"name": "Default"})).unwrap();
+    assert_eq!(s.prefs.labels.rgb(Label::Violet), Label::Violet.rgb());
+}
+
 /// The built-in presets: Default (the labels as shipped), Bright and Roles, each with 16 distinct
 /// names and valid colours (Bright's and Roles' clearly different); Roles puts the label defaults
 /// on matching roles.

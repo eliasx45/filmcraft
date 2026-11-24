@@ -40,7 +40,7 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
             "clip.interpretFootage",
             "Interpret Footage…",
             &["Clip", "Modify"],
-            r#"{"items":[id]?,"colorSpace":"auto"|"<color space id>"?,"pixelAspect":[num,den]|"file"?}"#,
+            r#"{"items":[id]?,"colorSpace":"auto"|"<color space id>"?,"pixelAspect":[num,den]|"file"?,"frameRate":fps|[num,den]|"file"? (play the footage at this rate: clips keep their frames and get shorter or longer)}"#,
             has_footage,
             interpret,
         ),
@@ -334,9 +334,11 @@ pub(crate) fn footage_targets(s: &Session, p: &Value) -> Vec<ItemId> {
     v
 }
 
-/// `clip.interpretFootage`: the colour space (`colorSpace`) and / or the pixel aspect ratio
-/// (`pixelAspect`) the footage is interpreted with. `"auto"` / `"file"` go back to the file's
-/// metadata; a parameter left out keeps its current interpretation.
+/// `clip.interpretFootage`: the colour space (`colorSpace`), the pixel aspect ratio
+/// (`pixelAspect`) and / or the frame rate (`frameRate`) the footage is interpreted with.
+/// `"auto"` / `"file"` go back to the file's metadata; a parameter left out keeps its current
+/// interpretation. A new frame rate moves the media times of the clips already edited from the
+/// footage so they keep their frames ([`filmcraft_project::Project::rescale_media_time`]).
 fn interpret(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "clip.interpretFootage";
     let items = footage_targets(s, p);
@@ -356,11 +358,30 @@ fn interpret(s: &mut Session, p: &Value) -> Result<Value> {
                 bad(CMD, format!("pixelAspect must be [num, den] between 1:{0} and {0}:1, or \"file\"", filmcraft_project::MAX_PIXEL_ASPECT))
             })?)),
         };
-    if cs.is_none() && par.is_none() {
-        return Err(bad(CMD, "need `colorSpace` (auto or a colour space id) or `pixelAspect`"));
+    let rate = match p.get("frameRate") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(f)) if f == "file" || f == "auto" => Some(None),
+        Some(v) => Some(Some(frame_rate_p(v).ok_or_else(|| bad(CMD, "frameRate must be frames per second (24.096), [num, den] or \"file\""))?)),
+    };
+    if let Some(Some(r)) = rate {
+        // only a movie or image sequence with a picture can change its rate, and only within
+        // 1/100× to 100× of the file's
+        let refused: Vec<String> = items
+            .iter()
+            .filter_map(|i| s.project.item(*i))
+            .filter(|it| it.as_media().is_none_or(|m| !filmcraft_media::conform::can_conform(&m.info, r)))
+            .map(|it| it.name.clone())
+            .collect();
+        if !refused.is_empty() {
+            return Err(bad(CMD, format!("can't play at {} fps (only video, within 1/100× to 100× of the file's rate): {}", fmt_rate(r), refused.join(", "))));
+        }
+    }
+    if cs.is_none() && par.is_none() && rate.is_none() {
+        return Err(bad(CMD, "need `colorSpace` (auto or a colour space id), `pixelAspect` or `frameRate`"));
     }
     s.edit("Interpret Footage", |pr, _| {
         for i in &items {
+            let mut rescale = None;
             if let Some(ItemKind::Media(m)) = pr.item_mut(*i).map(|it| &mut it.kind) {
                 if let Some(cs) = cs {
                     m.interpret.color_space = cs;
@@ -368,6 +389,14 @@ fn interpret(s: &mut Session, p: &Value) -> Result<Value> {
                 if let Some(par) = par {
                     m.interpret.par = par;
                 }
+                if let Some(r) = rate {
+                    let before = m.frame_rate();
+                    m.interpret.frame_rate = r;
+                    rescale = Some((before, m.frame_rate()));
+                }
+            }
+            if let Some((from, to)) = rescale {
+                pr.rescale_media_time(*i, from, to);
             }
         }
         Ok(())
@@ -377,7 +406,32 @@ fn interpret(s: &mut Session, p: &Value) -> Result<Value> {
         "items": items.iter().map(|i| i.0).collect::<Vec<_>>(),
         "colorSpace": first.and_then(|m| m.interpret.color_space).map(|c| c.id()).unwrap_or("auto"),
         "pixelAspect": first.map(|m| m.pixel_aspect()),
+        "frameRate": first.map(|m| m.frame_rate().as_f64()),
+        "fileFrameRate": first.map(|m| m.info.frame_rate().as_f64()),
+        "duration": first.map(|m| m.duration().0),
     }))
+}
+
+/// A frame rate given as frames per second (`24.096`; common rates such as 23.976 become their
+/// exact NTSC fractions) or as `[num, den]`.
+fn frame_rate_p(v: &Value) -> Option<filmcraft_time::FrameRate> {
+    let r = match v {
+        Value::Number(n) => {
+            let fps = n.as_f64().filter(|f| f.is_finite() && *f > 0.0 && *f <= 1000.0)?;
+            filmcraft_time::FrameRate::from_f64(fps)
+        }
+        Value::Array(a) => {
+            let [n, d] = a.as_slice() else { return None };
+            filmcraft_time::FrameRate::new(n.as_i64()?, d.as_i64()?)
+        }
+        _ => return None,
+    };
+    (r.num > 0 && r.den > 0).then_some(r)
+}
+
+fn fmt_rate(r: filmcraft_time::FrameRate) -> String {
+    let s = format!("{:.3}", r.as_f64());
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 /// `[num, den]` as a pixel aspect ratio FilmCraft can use ([`filmcraft_project::checked_par`]).

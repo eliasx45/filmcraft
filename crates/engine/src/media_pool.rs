@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use filmcraft_frame::{AudioBuffer, VideoFrame};
+use filmcraft_media::conform::ConformSource;
 use filmcraft_media::generators::GeneratorSource;
 use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaSource, Opener, SharedSource};
 use filmcraft_project::{ItemId, MediaClip, MediaRef, Project};
@@ -87,10 +88,23 @@ pub const PROBE_WHOLE_FILE_MAX: u64 = 64 * 1024 * 1024;
 /// without a key). A generator's key holds its parameters, so a Color Matte whose color changes
 /// (or comes back with undo) is generated again.
 pub fn media_key(m: &MediaClip) -> String {
-    match &m.media {
+    let key = match &m.media {
         MediaRef::File { path } if m.offline => format!("offline:{path}"),
         MediaRef::File { path } => format!("file:{path}"),
         MediaRef::Generator(g) => format!("generator:{g:?}"),
+    };
+    // Interpret Footage's frame rate: a new rate is a new source
+    match m.conform_rate() {
+        Some(r) => format!("{key}@{}/{}", r.num, r.den),
+        None => key,
+    }
+}
+
+/// `src` played at the rate Interpret Footage assumes for `m`, if any ([`ConformSource`]).
+fn conformed(m: &MediaClip, src: SharedSource) -> SharedSource {
+    match m.conform_rate() {
+        Some(rate) => ConformSource::wrap(src, rate),
+        None => src,
     }
 }
 
@@ -393,6 +407,7 @@ impl MediaPool {
                 }
             },
         };
+        let src = conformed(m, src);
         self.sources.write().unwrap_or_else(PoisonError::into_inner).insert(item, (key, src.clone()));
         Some(src)
     }
@@ -413,7 +428,7 @@ impl MediaPool {
         let reader = services.reader(&file)?.ok()?;
         let openers = self.openers.read().unwrap_or_else(PoisonError::into_inner).clone();
         let src = filmcraft_media::reader::open_reader_within(&file_name(&file), reader, &filmcraft_codecs::reader_openers(), &openers, 0).ok()?;
-        Some(self.unsupported_as_slate(item, path, src))
+        Some(conformed(m, self.unsupported_as_slate(item, path, src)))
     }
 
     fn set_offline(&self, item: ItemId, reason: OfflineReason, path: &str, error: &str) {
@@ -421,7 +436,10 @@ impl MediaPool {
     }
 
     fn proxy_source(&self, item: ItemId, path: &str, m: &MediaClip, services: &dyn Services) -> Option<SharedSource> {
-        let key = format!("proxy:{path}");
+        let key = match m.conform_rate() {
+            Some(r) => format!("proxy:{path}@{}/{}", r.num, r.den),
+            None => format!("proxy:{path}"),
+        };
         if let Some((k, s)) = self.proxies.read().unwrap_or_else(PoisonError::into_inner).get(&item)
             && *k == key
         {
@@ -441,7 +459,7 @@ impl MediaPool {
                 } else {
                     None
                 };
-                let src: SharedSource = Arc::new(ProxySource { proxy: s, info: m.info.clone(), audio_from });
+                let src = conformed(m, Arc::new(ProxySource { proxy: s, info: m.info.clone(), audio_from }));
                 self.proxies.write().unwrap_or_else(PoisonError::into_inner).insert(item, (key, src.clone()));
                 Some(src)
             }

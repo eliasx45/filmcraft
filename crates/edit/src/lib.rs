@@ -152,9 +152,12 @@ pub fn clear_track_range(track: &mut Track, range: TimeRange, ctx: &mut EditCtx,
 
 /// Shift every item starting at or after `at` by `delta`.
 pub fn shift_track_from(track: &mut Track, at: Tick, delta: Tick) {
-    for i in &mut track.items {
-        if i.start >= at {
-            i.start += delta;
+    // a track with nothing after `at` keeps its shared clips
+    if delta != Tick::ZERO && track.items.iter().any(|i| i.start >= at) {
+        for i in &mut track.items {
+            if i.start >= at {
+                i.start += delta;
+            }
         }
     }
     for tr in &mut track.transitions {
@@ -425,9 +428,12 @@ pub fn delete_items(seq: &mut Sequence, items: &[ClipId]) -> usize {
         if tr.locked {
             continue;
         }
-        let before = tr.items.len();
-        tr.items.retain(|i| !items.contains(&i.id));
-        n += before - tr.items.len();
+        // a track without any of them keeps its shared clips (it is not copied)
+        if tr.items.iter().any(|i| items.contains(&i.id)) {
+            let before = tr.items.len();
+            tr.items.retain(|i| !items.contains(&i.id));
+            n += before - tr.items.len();
+        }
         remove_orphan_transitions(tr);
     }
     n

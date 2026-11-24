@@ -300,7 +300,9 @@ pub struct Track {
     pub id: TrackId,
     pub kind: TrackKind,
     pub name: String,
-    pub items: Vec<TrackItem>,
+    /// The clips, sorted by start. Copy-on-write ([`crate::Shared`]): an edit's undo copy of the
+    /// project copies only the tracks whose clips it changes.
+    pub items: crate::Shared<Vec<TrackItem>>,
     pub transitions: Vec<Transition>,
     pub locked: bool,
     pub sync_lock: bool,
@@ -330,7 +332,7 @@ impl Track {
             id,
             kind,
             name,
-            items: Vec::new(),
+            items: crate::Shared::default(),
             transitions: Vec::new(),
             locked: false,
             sync_lock: true,
@@ -357,11 +359,16 @@ impl Track {
     pub fn item(&self, id: ClipId) -> Option<&TrackItem> {
         self.items.iter().find(|i| i.id == id)
     }
+    /// The clip `id`, to change: only a track that has it copies its shared clips.
     pub fn item_mut(&mut self, id: ClipId) -> Option<&mut TrackItem> {
-        self.items.iter_mut().find(|i| i.id == id)
+        let at = self.items.iter().position(|i| i.id == id)?;
+        self.items.get_mut(at)
     }
     pub fn sort(&mut self) {
-        self.items.sort_by_key(|i| i.start);
+        // sorted clips stay shared
+        if !self.items.is_sorted_by_key(|i| i.start) {
+            self.items.sort_by_key(|i| i.start);
+        }
         self.transitions.sort_by_key(|t| t.start);
     }
     /// Invariant check: items do not overlap.

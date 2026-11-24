@@ -250,10 +250,9 @@ impl Sequence {
         self.all_tracks().find_map(|t| t.item(id).map(|i| (t.id, i)))
     }
     pub fn find_item_mut(&mut self, id: ClipId) -> Option<(TrackId, &mut TrackItem)> {
-        self.all_tracks_mut().find_map(|t| {
-            let tid = t.id;
-            t.item_mut(id).map(|i| (tid, i))
-        })
+        // look first, then borrow mutably: only the track holding the clip copies its clips
+        let tid = self.all_tracks().find(|t| t.item(id).is_some())?.id;
+        self.track_mut(tid)?.item_mut(id).map(|i| (tid, i))
     }
     pub fn frame_rate(&self) -> FrameRate {
         self.settings.frame_rate

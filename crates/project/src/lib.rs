@@ -26,6 +26,7 @@ pub mod mask;
 pub mod mixer;
 pub mod multicam;
 pub mod narration;
+pub mod shared;
 pub mod transcript;
 pub mod vtransition;
 
@@ -72,6 +73,7 @@ pub use sequence::{
     validate_frame_size,
 };
 pub use settings::{IngestAction, IngestSettings, ProjectSettings, ScratchDisks};
+pub use shared::Shared;
 pub use source::resolve_auto_points;
 pub use track::{
     AudioChannels, FieldOptions, FieldProcessing, Marker, MarkerKind, TimeInterpolation, Track, TrackItem, TrackKind, Transition, TransitionAlign,
@@ -446,6 +448,76 @@ impl Project {
             m.mark_in = m.mark_in.map(|t| t - delta);
             m.mark_out = m.mark_out.map(|t| t - delta);
             m.markers.iter_mut().for_each(|mk| mk.start -= delta);
+        }
+    }
+
+    /// An item now plays at `to` frames per second instead of `from` (Interpret Footage ▸ Assume
+    /// this frame rate): every media time of it is moved so that it still names the same frame.
+    /// That is the source in-points, frame holds and keyframes of every track item that shows the
+    /// item or one of its subclips, the subclip ranges, and the clip's own marks and markers.
+    /// Track items keep their start and their frames, so they get shorter at a faster rate and
+    /// longer at a slower one; a longer one stops at the next clip on its track (nothing is
+    /// overwritten or rippled), and every end stays on a frame of its sequence.
+    pub fn rescale_media_time(&mut self, item: ItemId, from: FrameRate, to: FrameRate) {
+        let scale = |t: Tick| filmcraft_media::conform::rescale(t, from, to);
+        if FrameRate::new(from.num, from.den) == FrameRate::new(to.num, to.den) {
+            return;
+        }
+        let mut users = vec![item];
+        for it in self.items.values_mut() {
+            if let ItemKind::Subclip { parent, range, .. } = &mut it.kind
+                && *parent == item
+            {
+                *range = TimeRange::new(scale(range.start), scale(range.duration));
+                users.push(it.id);
+            }
+        }
+        // the footage's length at the new rate: no clip may run past it (`item` already plays at `to`)
+        let media_end = self.item(item).map(ProjectItem::duration).filter(|d| d.0 > 0);
+        for it in self.items.values_mut() {
+            let ItemKind::Sequence(seq) = &mut it.kind else { continue };
+            if !seq.all_tracks().any(|t| t.items.iter().any(|ti| users.contains(&ti.item))) {
+                continue;
+            }
+            let seq = std::sync::Arc::make_mut(seq);
+            let rate = seq.settings.frame_rate;
+            for t in seq.all_tracks_mut() {
+                // where each clip must stop: the start of the next clip on the track
+                let mut starts: Vec<Tick> = t.items.iter().map(|ti| ti.start).collect();
+                starts.sort_unstable();
+                for ti in t.items.iter_mut().filter(|ti| users.contains(&ti.item)) {
+                    ti.source_in = scale(ti.source_in);
+                    if let Some(h) = &mut ti.frame_hold {
+                        *h = scale(*h);
+                    }
+                    for e in &mut ti.effects {
+                        for p in e.params.values_mut() {
+                            for k in &mut p.keyframes {
+                                k.time = scale(k.time);
+                            }
+                        }
+                    }
+                    if ti.frame_hold.is_some() {
+                        continue;
+                    }
+                    let next = starts.iter().copied().find(|s| *s > ti.start).unwrap_or(Tick(i64::MAX));
+                    let mut end = rate.snap_nearest(Tick(ti.start.0.saturating_add(scale(ti.duration).0))).min(next);
+                    if let Some(media_end) = media_end.filter(|_| ti.speed > 0.0 && !ti.reverse && ti.item == item) {
+                        let left = (media_end.0.saturating_sub(ti.source_in.0)) as f64 / ti.speed;
+                        end = end.min(rate.snap(Tick(ti.start.0.saturating_add(left as i64))));
+                    }
+                    let end = end.max(Tick(ti.start.0.saturating_add(rate.frame_duration().0)));
+                    ti.duration = end - ti.start;
+                }
+            }
+        }
+        if let Some(m) = self.item_mut(item).and_then(|i| i.as_media_mut()) {
+            m.mark_in = m.mark_in.map(scale);
+            m.mark_out = m.mark_out.map(scale);
+            m.markers.iter_mut().for_each(|mk| {
+                mk.start = scale(mk.start);
+                mk.duration = scale(mk.duration);
+            });
         }
     }
 

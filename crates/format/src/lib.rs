@@ -266,7 +266,7 @@ mod tests {
         let b = p.make_track_item(layer, TrackKind::Video, rate.tick_of(24), range, rate).unwrap();
         let mut c = p.make_track_item(layer, TrackKind::Video, rate.tick_of(200), range, rate).unwrap();
         c.duration = Tick::ZERO;
-        p.sequence_mut(seq).unwrap().video_tracks[0].items = vec![a, b, c];
+        p.sequence_mut(seq).unwrap().video_tracks[0].items = vec![a, b, c].into();
         assert!(p.sequence(seq).unwrap().check().is_err(), "the sequence breaks the editor's invariants");
         let loaded = decode(&encode(&p, false)).unwrap_or_else(|e| panic!("a project that opened before is refused: {e}"));
         assert_eq!(loaded.project.sequence(seq).unwrap().video_tracks[0].items.len(), 3);
@@ -287,7 +287,7 @@ mod tests {
         let mut item = p.make_track_item(graphic, TrackKind::Video, Tick::ZERO, TimeRange::new(Tick::ZERO, rate.tick_of(100)), rate).unwrap();
         item.effects = vec![new_text_layer("one", Default::default(), 100.0), new_text_layer("two", Default::default(), 100.0)];
         assert!(item.effects.iter().all(|e| filmcraft_project::gtemplate::layer_uid(e) == 0));
-        p.sequence_mut(seq).unwrap().video_tracks[0].items = vec![item];
+        p.sequence_mut(seq).unwrap().video_tracks[0].items = vec![item].into();
         let loaded = decode(&encode(&p, false)).expect("an old project still opens");
         let item = &loaded.project.sequence(seq).unwrap().video_tracks[0].items[0];
         let uids: Vec<u64> = layer_indices(&item.effects).into_iter().map(|i| filmcraft_project::gtemplate::layer_uid(&item.effects[i])).collect();

@@ -81,6 +81,23 @@ fn import_label_preset(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"name": preset.name, "presets": presets_json(s)}))
 }
 
+/// Settings ▸ Labels ▸ Label Color Presets, picking one: the labels take the preset's names and
+/// colours (the label defaults stay) and the preferences are saved, as OK in Settings does.
+fn apply_label_preset(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "labels.applyPreset";
+    let name = str_p(p, "name").ok_or_else(|| bad(CMD, "need `name`"))?;
+    let all = s.label_presets();
+    let (preset, _) = all
+        .iter()
+        .find(|(q, _)| q.name == name)
+        .or_else(|| all.iter().find(|(q, _)| q.name.eq_ignore_ascii_case(name)))
+        .ok_or_else(|| bad(CMD, format!("there is no label color preset “{name}” (labels.presets lists them)")))?;
+    let mut next = s.prefs.clone();
+    preset.apply(&mut next.labels);
+    s.set_prefs(next).map_err(|e| EngineError::Other(format!("saving preferences: {e}")))?;
+    Ok(presets_json(s))
+}
+
 fn export_label_preset(s: &mut Session, p: &Value) -> Result<Value> {
     let path = str_p(p, "path").ok_or_else(|| bad("labels.exportPreset", "need `path`"))?;
     let preset = LabelPreset::export(Path::new(path), &s.prefs.labels).map_err(|e| bad("labels.exportPreset", e))?;
@@ -100,6 +117,7 @@ pub fn commands() -> Vec<CommandSpec> {
         spec("mediaCache.clean", "Delete Media Cache Files", r#"{"all":bool?}"#, cache_clean, true),
         spec("labels.presets", "Label Color Presets", "{}", label_presets, false),
         spec("labels.importPreset", "Import Label Color Preset", r#"{"path":str}"#, import_label_preset, true),
+        spec("labels.applyPreset", "Apply Label Color Preset", r#"{"name":str}"#, apply_label_preset, true),
         spec("labels.exportPreset", "Export Label Color Preset", r#"{"path":str}"#, export_label_preset, true),
         spec("labels.deletePreset", "Delete Label Color Preset", r#"{"name":str}"#, delete_label_preset, true),
     ]

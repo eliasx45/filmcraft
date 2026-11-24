@@ -30,7 +30,7 @@ fn clip(s: &Session, id: u64) -> filmcraft_project::TrackItem {
 }
 
 fn all_clips(s: &Session) -> Vec<filmcraft_project::TrackItem> {
-    s.active_sequence().unwrap().all_tracks().flat_map(|t| t.items.clone()).collect()
+    s.active_sequence().unwrap().all_tracks().flat_map(|t| t.items.to_vec()).collect()
 }
 
 #[test]

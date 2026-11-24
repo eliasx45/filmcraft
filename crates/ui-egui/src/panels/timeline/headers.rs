@@ -161,10 +161,6 @@ pub(super) fn draw_headers(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequ
         }
         // 4. upper line icons
         header_line_buttons(app, ui, seq, r, tr, visible, hrect, &label, t, &mut actions, &mut vo_action);
-        // 5. name on the lower line (or inline when short)
-        if hrect.height() >= 40.0 {
-            p.text(pos2(hrect.min.x + 94.0, hrect.min.y + 34.0), Align2::LEFT_CENTER, &tr.name, Tokens::ui(11.0), t.text_dim);
-        }
         // resize track height by dragging the header's bottom edge, or the outer edge of the top video
         // track or the last audio track, which also reaches into the empty space past it
         let header_column = Rect::from_min_max(pos2(hrect.min.x, clip_rect.min.y), pos2(hrect.max.x, clip_rect.max.y));
@@ -192,10 +188,18 @@ pub(super) fn draw_headers(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequ
             egui::Id::unique(("hdr", r.track.0)),
             Sense::click(),
         );
-        if resp.double_clicked() {
+        // (a double-click on the name renames the track instead, see `track_name`)
+        if resp.double_clicked() && !name_double_clicked(ui, hrect, visible, r.kind) {
             let h = if r.kind == TrackKind::Video { &mut app.ui.timeline.video_track_h } else { &mut app.ui.timeline.audio_track_h };
             *h = if *h < 50.0 { 64.0 } else { 30.0 };
         }
+        // 5. the track name, after the header's own double-click area, so a double-click on the
+        // name renames instead of toggling the height
+        track_name(app, ui, r, tr, (hrect, visible), &label, &mut actions);
+    }
+    // a rename whose track went away (deleted, undone, another sequence opened) ends
+    if app.ui.timeline.rename_track.as_ref().is_some_and(|rn| seq.track(filmcraft_project::TrackId(rn.track)).is_none()) {
+        app.ui.timeline.rename_track = None;
     }
     // column separator
     ui.painter().line_segment([pos2(rect.min.x + hw - 0.5, vclip.min.y), pos2(rect.min.x + hw - 0.5, aclip.max.y + MASTER_H)], Stroke::new(1.0, t.separator));
@@ -207,6 +211,111 @@ pub(super) fn draw_headers(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequ
     run_track_menu(app, ui, header_menu);
     if let Some(a) = vo_action {
         crate::panels::voiceover::run(app, &ui.ctx().clone(), a);
+    }
+}
+
+/// A track header's name (#654): on the lower line of a tall header, after the buttons of a short
+/// one when there is room, cut with "…" and whole on hover. A double-click on it, or the header
+/// menu's Rename…, edits it in place ([`rename_field`]).
+fn track_name(
+    app: &mut FilmcraftApp,
+    ui: &mut egui::Ui,
+    r: &Row,
+    tr: &filmcraft_project::Track,
+    (hrect, visible): (Rect, Rect),
+    label: &str,
+    actions: &mut Vec<(String, Value)>,
+) {
+    let name_rect = track_name_rect(hrect, r.kind);
+    if app.ui.timeline.rename_track.as_ref().is_some_and(|rn| rn.track == r.track.0) {
+        // a short header without room for the name edits it over its upper line
+        let field = name_rect.unwrap_or_else(|| Rect::from_min_max(pos2(hrect.min.x + 90.0, hrect.min.y), pos2(hrect.max.x - 4.0, hrect.max.y)));
+        rename_field(app, ui, field.intersect(visible), r.track, label, actions);
+        return;
+    }
+    let Some(nr) = name_rect.map(|nr| nr.intersect(visible)).filter(|nr| nr.width() > 0.0 && nr.height() > 0.0) else { return };
+    let dim = app.tokens.text_dim;
+    let galley = elided(ui, &tr.name, Tokens::ui(11.0), dim, nr.width());
+    let cut = galley.size().x + 0.5 < ui.fonts_mut(|f| f.layout_no_wrap(tr.name.clone(), Tokens::ui(11.0), dim)).size().x;
+    ui.painter().with_clip_rect(visible).galley(pos2(nr.min.x, nr.center().y - galley.size().y / 2.0), galley, dim);
+    app.auto.add(&format!("timeline.track.{label}.name"), nr, &tr.name);
+    let nresp = crate::widgets::accessible_name(
+        ui.interact(nr, egui::Id::unique(("trackName", r.track.0)), Sense::click()),
+        format!("{} {}", tl!("Track name"), tr.name),
+    );
+    let nresp = if cut { nresp.on_hover_text(&tr.name) } else { nresp.on_hover_text(tl!("Double-click to rename the track")) };
+    if nresp.double_clicked() || name_double_clicked(ui, hrect, visible, r.kind) {
+        app.ui.timeline.rename_track = Some(crate::state::TrackRename { track: r.track.0, text: tr.name.clone(), focused: false });
+    }
+}
+
+/// Whether a double-click happened on the name of the header at `hrect`. Read from the pointer
+/// rather than a widget, as the name sits inside the header's own double-click area (which
+/// toggles the track height) and the two clicks may arrive in one frame.
+fn name_double_clicked(ui: &egui::Ui, hrect: Rect, visible: Rect, kind: TrackKind) -> bool {
+    let Some(nr) = track_name_rect(hrect, kind).map(|nr| nr.intersect(visible)) else { return false };
+    ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary) && i.pointer.interact_pos().is_some_and(|p| nr.contains(p)))
+}
+
+/// Where a track header shows its name: the lower line of a tall header, else the rest of the
+/// upper line after the buttons, if at least a short word fits there.
+fn track_name_rect(hrect: Rect, kind: TrackKind) -> Option<Rect> {
+    if hrect.height() >= 40.0 {
+        return Some(Rect::from_min_max(pos2(hrect.min.x + 94.0, hrect.min.y + 26.0), pos2(hrect.max.x - 6.0, (hrect.min.y + 42.0).min(hrect.max.y - 2.0))));
+    }
+    // past the last upper-line button: output toggle (video) or automation (audio)
+    let x0 = hrect.min.x + if kind == TrackKind::Video { 140.0 } else { 204.0 };
+    (hrect.max.x - 6.0 - x0 >= 24.0).then(|| Rect::from_min_max(pos2(x0, hrect.min.y + 2.0), pos2(hrect.max.x - 6.0, hrect.max.y - 2.0)))
+}
+
+/// `text` on one line, cut to `max_width` with a trailing "…".
+fn elided(ui: &egui::Ui, text: &str, font: egui::FontId, color: Color32, max_width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(text.to_owned(), egui::TextFormat::simple(font, color));
+    job.wrap.max_width = max_width.max(0.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    ui.fonts_mut(|f| f.layout_job(job))
+}
+
+/// The in-place track name field (automation id `timeline.track.<V1|A1…>.rename`). It takes the
+/// keyboard focus with its text selected; Enter or a click elsewhere renames the track with
+/// `timeline.setTrack` (one undo step), Escape or an empty name keeps the old one.
+fn rename_field(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, track: filmcraft_project::TrackId, label: &str, actions: &mut Vec<(String, Value)>) {
+    let Some((mut text, focused)) = app.ui.timeline.rename_track.as_ref().map(|rn| (rn.text.clone(), rn.focused)) else { return };
+    let rect = if rect.height() < 18.0 { Rect::from_center_size(rect.center(), vec2(rect.width(), 18.0)) } else { rect };
+    let id = egui::Id::unique(("trackRenameField", track.0));
+    let resp = crate::widgets::accessible_name(
+        ui.put(rect, egui::TextEdit::singleline(&mut text).id(id).font(Tokens::ui(11.0)).margin(vec2(3.0, 1.0))),
+        tl!("Rename track"),
+    );
+    app.auto.add(&format!("timeline.track.{label}.rename"), rect, "Rename track");
+    // the first frame: take the focus and select the whole name, so typing replaces it
+    if !focused {
+        if let Some(rn) = app.ui.timeline.rename_track.as_mut() {
+            rn.focused = true;
+        }
+        resp.request_focus();
+        let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()))));
+        state.store(ui.ctx(), id);
+        ui.ctx().request_repaint();
+    }
+    let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    // a field that never got the focus still ends at a click elsewhere
+    let clicked_elsewhere = focused && !resp.has_focus() && !resp.hovered() && ui.input(|i| i.pointer.any_pressed());
+    let done = escape || resp.lost_focus() || clicked_elsewhere;
+    if !done {
+        if let Some(rn) = app.ui.timeline.rename_track.as_mut() {
+            rn.text = text;
+        }
+        return;
+    }
+    app.ui.timeline.rename_track = None;
+    let name = text.trim();
+    let old = app.session.active_sequence().and_then(|q| q.track(track)).map(|tr| tr.name.clone());
+    if !escape && !name.is_empty() && old.as_deref() != Some(name) {
+        actions.push(("timeline.setTrack".into(), json!({"track": track.0, "name": name})));
     }
 }
 

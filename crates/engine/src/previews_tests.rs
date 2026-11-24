@@ -47,8 +47,8 @@ fn session_with(name: &str, video: Generator) -> (Session, ClipId) {
     a.effects.push(find_effect("tint").unwrap().instance());
     let a_id = a.id;
     let q = p.sequence_mut(seq).unwrap();
-    q.video_tracks[0].items = vec![a, b];
-    q.audio_tracks[0].items = vec![au];
+    q.video_tracks[0].items = vec![a, b].into();
+    q.audio_tracks[0].items = vec![au].into();
     s.project = Arc::new(p);
     s.state.active_sequence = Some(seq);
     s.state.open_sequences = vec![seq];
@@ -327,7 +327,7 @@ fn enter_renders_the_red_segment_and_leaves_the_yellow_one() {
     };
     let red = clip(&mut p, 0, &["gaussian_blur", "sharpen", "lumetri", "noise"]);
     let yellow = clip(&mut p, 2, &["tint"]);
-    p.sequence_mut(seq).unwrap().video_tracks[0].items = vec![red, yellow];
+    p.sequence_mut(seq).unwrap().video_tracks[0].items = vec![red, yellow].into();
     s.project = Arc::new(p);
     s.state.active_sequence = Some(seq);
     s.state.open_sequences = vec![seq];

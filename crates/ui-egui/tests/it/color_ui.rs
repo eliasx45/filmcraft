@@ -297,6 +297,60 @@ fn interpret_footage_and_sequence_color_dialogs_and_hdr_scopes() {
     assert_eq!(info["override"], Value::Null, "{info}");
 }
 
+/// Focus Interpret Footage's frame rate field and delete what it holds.
+fn clear_rate_field(d: &mut Driver) {
+    d.click("colorDialog.frameRate.value");
+    d.ok("ui.key", json!({"key": "End"}));
+    for _ in 0..12 {
+        d.ok("ui.key", json!({"key": "Backspace"}));
+    }
+}
+
+/// Interpret Footage ▸ Frame Rate: "Assume this frame rate" with a typed rate plays the footage
+/// at it (24.096 fps overlays), one undo step; the dialog opens on the rate assumed, and "Use
+/// frame rate from file" goes back. A rate that isn't a number keeps the dialog open.
+#[test]
+fn interpret_footage_assumes_a_typed_frame_rate() {
+    let mut d = Driver::demo();
+    let clip = select_first_clip(&mut d);
+    let seq = d.exec("sequence.inspect", json!({}));
+    let item = seq["video"][0]["items"].as_array().unwrap().iter().find(|i| i["clip"] == clip).unwrap()["item"].as_u64().unwrap();
+    let rate = |d: &Driver| {
+        let m = d.harness.state().session.project.item(filmcraft_project::ItemId(item)).unwrap().as_media().unwrap().clone();
+        (m.frame_rate().as_f64(), m.duration())
+    };
+    let (file_rate, file_duration) = rate(&d);
+    d.ok("ui.menu.invoke", json!({"id": "clip.interpretFootage"}));
+    d.frames(3);
+    for id in ["colorDialog.frameRate.file", "colorDialog.frameRate.assume", "colorDialog.frameRate.value"] {
+        assert!(d.element(id).is_some(), "{id}");
+    }
+    d.click("colorDialog.frameRate.assume");
+    // a rate that isn't one: the dialog stays and says why
+    clear_rate_field(&mut d);
+    d.ok("ui.type", json!({"text": "fast"}));
+    d.click("colorDialog.ok");
+    assert!(d.harness.state().ui.color_dialog.is_some(), "a bad rate keeps the dialog open");
+    assert_eq!(rate(&d).0, file_rate);
+    clear_rate_field(&mut d);
+    d.ok("ui.type", json!({"text": "24.096"}));
+    d.snapshot("interpret-footage-frame-rate", None);
+    d.click("colorDialog.ok");
+    assert!(d.harness.state().ui.color_dialog.is_none());
+    let (assumed, conformed) = rate(&d);
+    assert!((assumed - 24.096).abs() < 1e-9, "{assumed}");
+    assert!(conformed != file_duration, "the footage's length follows its rate");
+    // reopened, the dialog shows the assumed rate; "from file" goes back
+    d.ok("ui.menu.invoke", json!({"id": "clip.interpretFootage"}));
+    d.frames(3);
+    assert!(matches!(&d.harness.state().ui.color_dialog, Some(filmcraft_ui_egui::state::ColorDialog::Interpret { frame_rate: Some(r), .. }) if r == "24.096"));
+    d.click("colorDialog.frameRate.file");
+    d.click("colorDialog.ok");
+    assert_eq!(rate(&d), (file_rate, file_duration));
+    d.exec("edit.undo", json!({}));
+    assert!((rate(&d).0 - 24.096).abs() < 1e-9, "each OK is one undo step");
+}
+
 #[test]
 fn apply_match_from_the_color_wheels_section() {
     let mut d = Driver::demo();

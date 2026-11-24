@@ -138,3 +138,24 @@ fn history_commands_ignore_unexpected_parameters() {
         assert_eq!(s.execute("history.list", json!({})).unwrap(), json!({"undo": [], "redo": []}), "{p}");
     }
 }
+
+/// An edit's undo step copies only the tracks it changes (#C4: an 83-track, 6,000-clip sequence
+/// deep-copied every clip for each nudge and kept a full copy per undo step). A keyframe on one
+/// clip leaves every other track's clips shared with the undo snapshot; undo still restores the
+/// clip as it was.
+#[test]
+fn an_edit_copies_only_the_tracks_it_changes() {
+    let mut s = Session::default();
+    s.execute("file.openDemoProject", json!({})).unwrap();
+    let q = s.active_sequence().unwrap().clone();
+    let (v1, a1) = (q.video_tracks[0].clone(), q.audio_tracks[0].clone());
+    assert!(!v1.items.is_empty() && !a1.items.is_empty(), "the demo has clips on V1 and A1");
+    let clip = v1.items[0].id;
+    s.execute("effects.setParam", json!({"clip": clip.0, "effect": "motion", "param": "scale", "value": 120.0})).unwrap();
+    let after = s.active_sequence().unwrap();
+    assert!(!filmcraft_project::Shared::ptr_eq(&after.video_tracks[0].items, &v1.items), "the edited track was copied");
+    assert!(filmcraft_project::Shared::ptr_eq(&after.audio_tracks[0].items, &a1.items), "an untouched track is shared, not copied");
+    assert_ne!(after.video_tracks[0].items, v1.items);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.active_sequence().unwrap().video_tracks[0].items, v1.items, "undo restores the clip");
+}

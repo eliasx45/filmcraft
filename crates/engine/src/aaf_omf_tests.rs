@@ -285,7 +285,7 @@ fn omf_renders_the_sound_of_a_nested_sequence() {
     assert_eq!((a[0].name.as_str(), a[0].start, a[0].duration), ("Inner", nest.start, nest.duration));
     assert!(s.project.sequence(a[0].item).is_none(), "media in the document, not a sequence");
     // what it plays: the nested sequence's two clips one after the other, at half amplitude
-    let inside = s.project.sequence(inner).unwrap().audio_tracks[0].items.clone();
+    let inside = s.project.sequence(inner).unwrap().audio_tracks[0].items.to_vec();
     assert_eq!(inside.len(), 2);
     let got = audio_of(&s, a[0].item, a[0].source_in.to_units_floor(48_000), 96_000);
     for (k, oc) in inside.iter().enumerate() {

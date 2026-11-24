@@ -1,6 +1,7 @@
-//! Colour dialogs: Clip ▸ Modify ▸ Interpret Footage… (Color Management) and Sequence ▸ Color
-//! Management… (working space, wide gamut, Auto Tone Map Media). Each applies one engine command
-//! on OK, so it is a single undo step. Automation ids: `colorDialog.space.<id>`,
+//! Colour dialogs: Clip ▸ Modify ▸ Interpret Footage… (Frame Rate, Color Management) and Sequence ▸
+//! Color Management… (working space, wide gamut, Auto Tone Map Media). Each applies one engine
+//! command on OK, so it is a single undo step. Automation ids: `colorDialog.frameRate.file`,
+//! `colorDialog.frameRate.assume`, `colorDialog.frameRate.value`, `colorDialog.space.<id>`,
 //! `colorDialog.working.<id>`, `colorDialog.wideGamut`, `colorDialog.autoToneMap`,
 //! `colorDialog.ok`, `colorDialog.cancel`.
 
@@ -30,7 +31,60 @@ pub fn open_interpret(app: &mut FilmcraftApp, params: &Value) {
         .and_then(|i| app.session.execute("media.colorInfo", json!({"item": i})).ok())
         .and_then(|v| v["override"].as_str().map(str::to_string))
         .unwrap_or_else(|| "auto".into());
-    app.ui.color_dialog = Some(ColorDialog::Interpret { items, color_space: current });
+    // the first item's assumed frame rate, if it has one
+    let rate = items
+        .first()
+        .and_then(|i| app.session.project.item(filmcraft_project::ItemId(*i)))
+        .and_then(|it| it.as_media())
+        .and_then(|m| m.conform_rate())
+        .map(|r| fps_text(r.as_f64()));
+    app.ui.color_dialog = Some(ColorDialog::Interpret { items, color_space: current, frame_rate: rate.clone(), opened_rate: rate });
+}
+
+/// Frames per second as typed in the dialog: up to three decimals, no trailing zeros.
+fn fps_text(fps: f64) -> String {
+    let s = format!("{fps:.3}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// The Frame Rate section of Interpret Footage: the file's rate, or one to assume instead
+/// (`colorDialog.frameRate.file`, `colorDialog.frameRate.assume`, `colorDialog.frameRate.value`).
+/// Greyed out when none of the items has a picture whose rate can change.
+fn frame_rate_section(app: &mut FilmcraftApp, ui: &mut egui::Ui, items: &[u64], frame_rate: &mut Option<String>) {
+    let (movable, file_rate) = {
+        let media: Vec<&filmcraft_project::MediaClip> =
+            items.iter().filter_map(|i| app.session.project.item(filmcraft_project::ItemId(*i))).filter_map(|it| it.as_media()).collect();
+        (
+            media.iter().any(|m| filmcraft_media::conform::can_conform(&m.info, m.info.frame_rate())),
+            media.first().filter(|m| m.info.video.is_some()).map(|m| fps_text(m.info.frame_rate().as_f64())),
+        )
+    };
+    ui.label(egui::RichText::new(tl!("Frame Rate")).strong());
+    ui.add_enabled_ui(movable, |ui| {
+        let file_label = match &file_rate {
+            Some(r) => tlf!("Use frame rate from file: {r} fps", r),
+            None => tl!("Use frame rate from file").to_string(),
+        };
+        if radio(app, ui, "colorDialog.frameRate.file", frame_rate.is_none(), &file_label) {
+            *frame_rate = None;
+        }
+        ui.horizontal(|ui| {
+            if radio(app, ui, "colorDialog.frameRate.assume", frame_rate.is_some(), tl!("Assume this frame rate:")) && frame_rate.is_none() {
+                *frame_rate = Some(file_rate.clone().unwrap_or_else(|| "24".into()));
+            }
+            let mut text = frame_rate.clone().unwrap_or_else(|| file_rate.clone().unwrap_or_default());
+            let r = crate::widgets::accessible_name(ui.add(egui::TextEdit::singleline(&mut text).desired_width(70.0)), tl!("Assumed frame rate"));
+            app.auto.add("colorDialog.frameRate.value", r.rect, "Assumed frame rate");
+            if r.changed() {
+                *frame_rate = Some(text);
+            }
+            ui.label(tl!("fps"));
+        });
+    });
+    if !movable {
+        ui.label(egui::RichText::new(tl!("Only video footage can play at another frame rate.")).small());
+    }
+    ui.add_space(6.0);
 }
 
 pub fn open_sequence(app: &mut FilmcraftApp) {
@@ -63,7 +117,7 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
     let mut apply: Option<(&'static str, Value)> = None;
     let mut close = false;
     match &mut d {
-        ColorDialog::Interpret { items, color_space } => {
+        ColorDialog::Interpret { items, color_space, frame_rate, opened_rate } => {
             let detected = items
                 .first()
                 .and_then(|i| app.session.execute("media.colorInfo", json!({"item": i})).ok())
@@ -77,6 +131,7 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
                 .resizable(false)
                 .default_width(380.0)
                 .show(ctx, |ui| {
+                    frame_rate_section(app, ui, items, frame_rate);
                     ui.label(
                         egui::RichText::new(if n == 1 { tlf!("Color Management · {n} item", n) } else { tlf!("Color Management · {n} items", n) }).strong(),
                     );
@@ -94,10 +149,29 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
                         }
                     });
                     let (ok, cancel) = buttons(app, ui);
-                    if ok {
-                        apply = Some(("clip.interpretFootage", json!({"items": items, "colorSpace": color_space})));
+                    let mut params = json!({"items": items, "colorSpace": color_space});
+                    // the frame rate only when it changed: footage that can't change rate still
+                    // takes the colour space
+                    let rate_ok = match frame_rate.as_deref() {
+                        _ if frame_rate == opened_rate => true,
+                        None => {
+                            params["frameRate"] = json!("file");
+                            true
+                        }
+                        Some(text) => match text.trim().replace(',', ".").parse::<f64>() {
+                            Ok(fps) if fps.is_finite() && fps > 0.0 => {
+                                params["frameRate"] = json!(fps);
+                                true
+                            }
+                            _ => false,
+                        },
+                    };
+                    if ok && !rate_ok {
+                        app.ui.status = tl!("Type a frame rate in frames per second, for example 24.096").to_string();
+                    } else if ok {
+                        apply = Some(("clip.interpretFootage", params));
                     }
-                    close = ok || cancel;
+                    close = (ok && rate_ok) || cancel;
                 });
         }
         ColorDialog::Sequence { working_space, wide_gamut, auto_tone_map } => {

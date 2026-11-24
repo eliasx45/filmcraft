@@ -60,7 +60,7 @@ fn corrupt_timeline_times_are_rejected_before_end_arithmetic() {
     let range = TimeRange::new(Tick::ZERO, rate.tick_of(24));
     let first = project.make_track_item(media, TrackKind::Video, Tick::ZERO, range, rate).unwrap();
     let second = project.make_track_item(media, TrackKind::Video, rate.tick_of(24), range, rate).unwrap();
-    project.sequence_mut(seq).unwrap().video_tracks[0].items = vec![first, second];
+    project.sequence_mut(seq).unwrap().video_tracks[0].items = vec![first, second].into();
     for start in [Tick(i64::MAX), Tick(i64::MIN), Tick::MAX] {
         project.sequence_mut(seq).unwrap().video_tracks[0].items[0].start = start;
         let result = std::panic::catch_unwind(|| project.sequence(seq).unwrap().check());

@@ -217,6 +217,12 @@ file ──► codecs (MP4/MOV, MKV, audio)        demux + decode, GOP-aware see
   `audio(start, frames, rate)` in media time. Sources are `Send + Sync` and shared by monitors,
   thumbnails, playback and export. The engine's `MediaPool` creates one per project item, lazily,
   through registered openers (`codecs::openers()`: MP4/MOV, MKV/WebM, audio files).
+- **Assumed frame rate.** Interpret Footage's `Interpretation::frame_rate` plays a movie or image
+  sequence at another rate (`clip.interpretFootage {frameRate}`): the pool wraps its source in
+  `media::conform::ConformSource`, whose info reports that rate and the conformed duration, so
+  frame `n` sits at `n / rate` and the sound is resampled with it. Changing the rate moves the
+  media times of the clips already edited (`Project::rescale_media_time`): they keep their frames
+  and get shorter or longer, stopping at the next clip.
 - **Pixel aspect ratio.** Demuxers report it in `VideoStreamInfo::par` (MP4/MOV `pasp`, Matroska
   display size, MXF aspect ratio, MPEG sequence header / VUI); Interpret Footage's
   `Interpretation::par` overrides it (`clip.interpretFootage {pixelAspect}`), and
