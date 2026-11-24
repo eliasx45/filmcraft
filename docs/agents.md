@@ -32,7 +32,15 @@ A refused command is an error that names the path and the roots. Media that a pr
 interchange file opened inside the roots refers to is read where that file says, and FilmCraft's own
 data folder (`--data-dir`: presets, caches, recovery) is the app's. In bridge mode the input tools
 (`ui_click`, `ui_key`, `ui_type`, `ui_drag`) act as a user in the app's own dialogs and are not
-checked. Headless mode also takes `--data-dir DIR`. Any other option is rejected (exit 2).
+checked. Headless mode also takes `--data-dir DIR` and `--no-user-prefs`. Any other option is
+rejected (exit 2).
+
+**Preferences.** Headless sessions (`mcp` and every other CLI subcommand) read the user's
+`preferences.json` from the data directory (`--data-dir DIR`, by default the app's), as the app does:
+default transition lengths, still duration and the other timeline, media and audio settings are the
+user's, so an agent edits as the user would. The file is read at startup, never written, and is the
+app's own (the automation roots don't apply to it). `--no-user-prefs` keeps FilmCraft's defaults, for
+runs that must not depend on whoever runs them (tests).
 
 **Claude Code.** The repository's `.mcp.json` registers both servers (`filmcraft` = bridge,
 `filmcraft-headless` = demo). Both point at `target/release/filmcraft-cli`, so build it first:
