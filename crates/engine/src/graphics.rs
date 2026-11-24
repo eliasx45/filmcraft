@@ -39,7 +39,12 @@ fn query(id: &'static str, label: &'static str, params: &'static str, run: Run) 
 
 /// Whether a track item is a graphic clip.
 pub fn is_graphic(s: &Session, seq: &Sequence, c: ClipId) -> bool {
-    seq.find_item(c).and_then(|(_, it)| s.project.item(it.item)).is_some_and(|p| matches!(p.kind, ItemKind::Graphic { .. }))
+    seq.find_item(c).is_some_and(|(_, it)| is_graphic_item(s, it.item))
+}
+
+/// Whether clips of project item `item` are graphic clips.
+fn is_graphic_item(s: &Session, item: ItemId) -> bool {
+    s.project.item(item).is_some_and(|p| matches!(p.kind, ItemKind::Graphic { .. }))
 }
 
 /// The graphic clip a command acts on: `clip`, else the first selected graphic clip, else the
@@ -751,12 +756,13 @@ fn arrange_layer(s: &mut Session, p: &Value, to: Value) -> Result<Value> {
 /// Graphic clips of the active sequence in timeline order (start, then track bottom → top).
 fn graphic_clips(s: &Session) -> Vec<(Tick, usize, ClipId)> {
     let Some(q) = s.active_sequence() else { return Vec::new() };
+    // each clip's own source item, not `is_graphic`, which looks the clip up again: that made
+    // this quadratic in the clips, and the menus ask every frame (#C4)
     let mut v: Vec<(Tick, usize, ClipId)> = q
         .video_tracks
         .iter()
         .enumerate()
-        .flat_map(|(ti, tr)| tr.items.iter().map(move |it| (it.start, ti, it.id)))
-        .filter(|(_, _, c)| is_graphic(s, q, *c))
+        .flat_map(|(ti, tr)| tr.items.iter().filter(|it| is_graphic_item(s, it.item)).map(move |it| (it.start, ti, it.id)))
         .collect();
     v.sort();
     v
@@ -813,7 +819,8 @@ fn has_three_layers(s: &Session) -> std::result::Result<(), String> {
 
 fn has_graphics_in_seq(s: &Session) -> std::result::Result<(), String> {
     has_seq(s)?;
-    if graphic_clips(s).is_empty() { Err("the sequence has no graphics".into()) } else { Ok(()) }
+    let any = s.active_sequence().is_some_and(|q| q.video_tracks.iter().any(|tr| tr.items.iter().any(|it| is_graphic_item(s, it.item))));
+    if any { Ok(()) } else { Err("the sequence has no graphics".into()) }
 }
 
 const ALIGN_PARAMS: &str = r#"{"clip":id?,"layers":[n]? (default: the selected layers; selected video clips move by Motion Position)}"#;
