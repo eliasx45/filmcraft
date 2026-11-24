@@ -68,6 +68,14 @@ Added after the upstream sync (19):
 | Show Direct Manipulation | ⌘T | `view.directManipulation` (new; View ▸ Direct Manipulation and the Program monitor's settings menu: off, the picture shows no transform handles) |
 | Window ▸ Workspaces ▸ Workspace 1–9 | ⌥⇧& ⌥⇧é ⌥⇧" ⌥⇧' ⌥⇧( ⌥⇧§ ⌥⇧è ⌥⇧! ⌥⇧ç | `window.workspace.slot1` … `slot9` (new: the workspace at that place in Window ▸ Workspaces) |
 
+Fork additions beyond his file (they were in the FilmCraft.app build of 2 Nov 2026; see
+[FEATURES.md](FEATURES.md)):
+
+| Command | Key | Why |
+|---|---|---|
+| Effect Controls: Ease In / Ease Out | & / é (`Physical+1` / `Physical+2`) as well as ⇧& / ⇧é | FilmCraft's own Effect Controls 1 / 2, which listing the commands for ⇧& / ⇧é would otherwise drop. With no keyframe selected the key goes on to Select Camera 1 / Effects panel. |
+| Paste Attributes | ⌘⌥V as well as ⇧V | Premiere's default chord, which he still reaches for. |
+
 ### Not mapped (20)
 
 | Premiere command (his key) | Why not |

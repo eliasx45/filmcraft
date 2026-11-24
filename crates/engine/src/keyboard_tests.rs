@@ -213,6 +213,39 @@ fn nudge_slip_and_slide_the_selection_with_undo() {
 }
 
 #[test]
+fn nudge_past_the_outermost_track_adds_one_in_one_undo_step() {
+    let mut s = demo();
+    let last = *items(&s, TrackKind::Video, 0).last().unwrap();
+    s.state.selection = vec![ClipId(last.0)];
+    let nv = s.active_sequence().unwrap().video_tracks.len();
+    for _ in 1..nv {
+        s.execute("timeline.nudgeUp", json!({})).unwrap();
+    }
+    assert_eq!(track_of(&s, last.0), s.active_sequence().unwrap().video_tracks[nv - 1].id);
+    // Alt+Up on the top video track: a new track above, the clip moves onto it
+    s.execute("timeline.nudgeUp", json!({})).unwrap();
+    let q = s.active_sequence().unwrap();
+    assert_eq!(q.video_tracks.len(), nv + 1);
+    assert_eq!(track_of(&s, last.0), q.video_tracks[nv].id);
+    assert_eq!(q.video_tracks[nv].name, format!("Video {}", nv + 1));
+    assert_eq!(clip(&s, last.0).start, last.1);
+    s.undo();
+    assert_eq!(s.active_sequence().unwrap().video_tracks.len(), nv, "one undo removes the track again");
+    assert_eq!(track_of(&s, last.0), s.active_sequence().unwrap().video_tracks[nv - 1].id);
+    // audio grows downwards: Alt+Down on the bottom audio track adds one below
+    let audio = s.active_sequence().unwrap().audio_tracks.iter().rev().find_map(|t| t.items.first().map(|i| i.id)).unwrap();
+    s.state.selection = vec![audio];
+    let na = s.active_sequence().unwrap().audio_tracks.len();
+    while track_of(&s, audio.0) != s.active_sequence().unwrap().audio_tracks[na - 1].id {
+        s.execute("timeline.nudgeDown", json!({})).unwrap();
+    }
+    s.execute("timeline.nudgeDown", json!({})).unwrap();
+    let q = s.active_sequence().unwrap();
+    assert_eq!(q.audio_tracks.len(), na + 1);
+    assert_eq!(track_of(&s, audio.0), q.audio_tracks[na].id);
+}
+
+#[test]
 fn targeting_toggles() {
     let mut s = demo();
     let seq = s.active_sequence().unwrap().clone();

@@ -342,3 +342,56 @@ fn a_wheel_turn_past_the_end_of_the_video_scroll_does_not_move_the_box() {
     d.frames(2);
     assert_eq!(d.selection(), before, "the release keeps what the box showed");
 }
+
+/// A box begun on a clip keeps that corner on the clip when the view zooms out mid-drag (the
+/// zoom key while dragging, to reach clips further along): the corner used to stay on the same
+/// screen pixel, which after the zoom was a later time, and the clips the box began on dropped
+/// out of the selection.
+#[test]
+fn zooming_out_mid_drag_keeps_the_clips_the_box_began_on() {
+    let mut d = Driver::demo();
+    let (a, b, ra, rb, _) = d.setup();
+    // begin on an empty video track above the middle of clip A, drag down to Video 1 past the end
+    let rows: Vec<egui::Rect> = {
+        let app = d.harness.state();
+        let seq = app.session.active_sequence().unwrap();
+        let layout = app.tl.layout.as_ref().expect("layout");
+        seq.video_tracks.iter().filter_map(|t| layout.rows.iter().find(|r| r.track == t.id).map(|r| r.rect)).collect()
+    };
+    let v1 = rows[0];
+    let start = rows
+        .iter()
+        .skip(1)
+        .map(|r| egui::pos2(ra.center().x, r.center().y))
+        .find(|p| d.ok("ui.timeline.hit", json!({"x": p.x, "y": p.y}))["hit"] == "empty")
+        .expect("an empty video track above clip A, on screen");
+    let end = egui::pos2(rb.max.x + 12.0, v1.center().y);
+    d.exec("timeline.select", json!({"clips": []}));
+    d.send(egui::Event::PointerMoved(start));
+    d.button(start, true);
+    d.move_to(start, end);
+    assert!(d.selected(a) && d.selected(b), "the box covers both clips");
+    // zoom out (the `-` shortcut) twice with the button still down
+    for _ in 0..2 {
+        d.send(egui::Event::Key {
+            key: egui::Key::Minus,
+            physical_key: Some(egui::Key::Minus),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        d.send(egui::Event::Key {
+            key: egui::Key::Minus,
+            physical_key: Some(egui::Key::Minus),
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        d.frames(20);
+    }
+    d.send(egui::Event::PointerMoved(end));
+    assert!(d.selected(a) && d.selected(b), "the box still begins on clip A after the zoom");
+    d.button(end, false);
+    d.frames(2);
+    assert!(d.selected(a) && d.selected(b), "the release keeps the clips the box began on");
+}

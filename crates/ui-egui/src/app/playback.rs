@@ -160,6 +160,22 @@ impl FilmcraftApp {
         }
     }
 
+    /// Continue running playback from the current playhead: a shortcut moved it while playing,
+    /// and the clock would otherwise pull it straight back (fork).
+    pub(super) fn reanchor_playback(&mut self, ctx: &egui::Context) {
+        // during the preroll the clock anchors on the playhead when the preroll ends
+        if !self.playback.playing || self.playback.preroll.is_some() {
+            return;
+        }
+        let now = self.now();
+        self.playback.anchor_tick = self.session.playhead();
+        self.playback.anchor_time = now;
+        self.playback.audio_seen = (0, now);
+        self.playback.smooth_playhead = None;
+        self.start_audio(now);
+        ctx.request_repaint();
+    }
+
     pub(super) fn start_audio(&mut self, now: f64) {
         let Some(seq_id) = self.session.state.active_sequence else { return };
         let start_tick = self.session.playhead();

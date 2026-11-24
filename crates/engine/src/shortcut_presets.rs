@@ -539,6 +539,10 @@ pub const ELIAS: &[Entry] = &[
     ("graphics.nudgeLeft5", "Cmd+Shift+Left", "Program"),
     ("playback.loop", "Cmd+L", "Effect Controls"),
     ("edit.clear", "Backspace", "Effect Controls"),
+    // Unshifted & / é (FilmCraft's own Effect Controls 1 / 2) still ease the selected keyframes:
+    // listing the commands below for ⇧& / ⇧é would otherwise drop those defaults
+    ("keyframes.easeIn", "Physical+1", "Effect Controls"),
+    ("keyframes.easeOut", "Physical+2", "Effect Controls"),
     ("mediaBrowser.openInSource", "Shift+O", "Media Browser"),
     ("graphics.newRectangle", "Cmd+Alt+R", ""),
     ("graphics.newEllipse", "Cmd+Alt+E", ""),
@@ -608,6 +612,8 @@ pub const ELIAS: &[Entry] = &[
     ("markers.markIn", "I", ""),
     ("app.settings.general", "Physical+Cmd+M", ""),
     ("edit.pasteAttributes", "Shift+V", ""),
+    // Premiere's default too, so the chord Elias reaches for still opens Paste Attributes
+    ("edit.pasteAttributes", "Cmd+Alt+V", ""),
     ("multicam.cutToCamera3", "Physical+Ctrl+3", ""),
     ("edit.paste", "Cmd+V", ""),
     ("multicam.cutToCamera4", "Physical+Ctrl+4", ""),

@@ -58,6 +58,7 @@ macro_rules! label_cmd {
 mod audio_options;
 mod common;
 mod edit_menu;
+mod effect_clipboard;
 mod enabled;
 mod file;
 mod replace;
@@ -69,6 +70,9 @@ pub use common::{SourceView, source_view};
 pub(crate) use common::{collapse_history, collect_ids};
 pub use edit_menu::is_attribute_effect;
 use edit_menu::{apply_label, consolidate_duplicates, paste_attributes, remove_attributes, remove_unused, select_all_matching, select_label_group};
+use effect_clipboard::{
+    can_paste_effects, can_paste_keyframes, copy_effects, copy_keyframes, delete_keyframes, paste_effects, paste_keyframes, remove_effects, reorder_effect,
+};
 use enabled::{
     can_label, can_make_subclip, can_paste_attributes, can_replace_from_bin, can_replace_from_source, has_audio_items, has_audio_target, has_clip_items,
     has_extractable, has_media_selection, has_project_items, has_subclip,
@@ -116,6 +120,29 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
             can_paste_attributes,
             paste_attributes,
         ),
+        spec("effects.copy", "Copy Effect", &[], None, r#"{"clip":id?,"indices":[u64]?}"#, has_seq, copy_effects),
+        spec("effects.paste", "Paste Effect", &[], None, r#"{"clips":[id]?,"scaleTimes":bool=true}"#, can_paste_effects, paste_effects),
+        spec(
+            "effects.copyKeyframes",
+            "Copy Keyframes",
+            &[],
+            None,
+            r#"{"keyframes":[{"clip":id,"effect":index,"param":str,"mask":n?,"time":mediaTicks}]}"#,
+            has_seq,
+            copy_keyframes,
+        ),
+        spec(
+            "effects.deleteKeyframes",
+            "Delete Keyframes",
+            &[],
+            None,
+            r#"{"keyframes":[{"clip":id,"effect":index,"param":str,"mask":n?,"time":mediaTicks}]}"#,
+            has_seq,
+            delete_keyframes,
+        ),
+        spec("effects.reorder", "Move Effect", &[], None, r#"{"clip":id,"from":index,"before":index?}"#, has_seq, reorder_effect),
+        spec("effects.removeMany", "Remove Effects", &[], None, r#"{"clip":id,"indices":[index]}"#, has_seq, remove_effects),
+        spec("effects.pasteKeyframes", "Paste Keyframes", &[], None, r#"{"clips":[id]?,"time":ticks?}"#, can_paste_keyframes, paste_keyframes),
         spec(
             "edit.removeAttributes",
             "Remove Attributes…",

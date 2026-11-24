@@ -94,6 +94,8 @@ pub struct ProjectPanelUi {
     /// The item a Shift-click selects a range from: the last one clicked without Shift.
     pub anchor: Option<u64>,
     pub rename: Option<Rename>,
+    /// Items copied in the Project panel (fork); Paste there makes copies of them.
+    pub clipboard: Vec<u64>,
     pub dialog: Option<ProjectDialog>,
     pub hover: Option<Hover>,
     /// List view column being resized and its width so far; the preference is written on release.

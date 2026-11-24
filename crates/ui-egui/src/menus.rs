@@ -236,6 +236,9 @@ pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut
     if app.ui.focused == PanelKind::Project && id == "edit.deselectAll" {
         return invoke(app, ctx, "project.deselectAll", params);
     }
+    if let Some(r) = fork_clipboard(app, id, &params) {
+        return r;
+    }
     if id == "edit.selectAll" && (crate::panels::graphics::select_all_edited_text(app) || crate::panels::effect_controls::select_all_keyframes(app)) {
         return Ok(Value::Null);
     }
@@ -792,6 +795,92 @@ pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut
     r
 }
 
+/// Where Copy / Paste go instead of timeline clips (fork, Elias's work of Oct 2026).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ForkClipboard {
+    /// Copy in the Project panel: the selected project items.
+    ProjectCopy,
+    /// Paste in the Project panel: copies of the copied items, with the same names, in their bins.
+    ProjectPaste,
+    /// Copy in Effect Controls with keyframes selected (they win over the effect, as in Premiere).
+    CopyKeyframes,
+    /// Copy in Effect Controls with an effect selected (Cmd/Shift-click selects several).
+    CopyEffects,
+    /// Paste onto the selected clips after Copy Keyframes.
+    PasteKeyframes,
+    /// Paste onto the selected clips after Copy Effect.
+    PasteEffects,
+}
+
+/// The [`ForkClipboard`] route `id` takes now, if any. The menus enable Copy / Paste for it.
+pub(crate) fn fork_clipboard_route(app: &FilmcraftApp, id: &str) -> Option<ForkClipboard> {
+    let project = app.ui.focused == PanelKind::Project;
+    let ec = app.ui.focused == PanelKind::EffectControls;
+    let st = &app.session.state;
+    match id {
+        "edit.copy" if project && !st.project_selection.is_empty() => Some(ForkClipboard::ProjectCopy),
+        "edit.copy" if ec && !app.ui.keyframe_selection.is_empty() => Some(ForkClipboard::CopyKeyframes),
+        "edit.copy" if ec && st.selected_effect.is_some() => Some(ForkClipboard::CopyEffects),
+        "edit.paste" if project && !app.ui.project_panel.clipboard.is_empty() => Some(ForkClipboard::ProjectPaste),
+        "edit.paste" if !st.selection.is_empty() && !st.keyframe_clipboard.is_empty() => Some(ForkClipboard::PasteKeyframes),
+        "edit.paste" if !st.selection.is_empty() && st.effect_clipboard.is_some() => Some(ForkClipboard::PasteEffects),
+        _ => None,
+    }
+}
+
+/// Copy / Paste (from the menus or the keyboard, no parameters) of Project panel items and of
+/// Effect Controls effects and keyframes ([`ForkClipboard`]). None: the command runs as usual.
+/// Media copied to the system clipboard after project items still wins a Project panel Paste, as
+/// for clips (#697).
+fn fork_clipboard(app: &mut FilmcraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
+    // `engine.execute` runs the engine's own Copy / Paste, as automation asks
+    if app.engine_call || !params.as_object().is_none_or(|o| o.is_empty()) {
+        return None;
+    }
+    let Some(route) = fork_clipboard_route(app, id) else {
+        // a timeline Copy / Cut replaces what Paste puts down
+        if matches!(id, "edit.copy" | "edit.cut") {
+            app.session.state.effect_clipboard = None;
+            app.session.state.keyframe_clipboard.clear();
+        }
+        return None;
+    };
+    let exec = |app: &mut FilmcraftApp, cmd: &str, p: Value| app.session.execute(cmd, p).map_err(|e| e.to_string());
+    let r = match route {
+        ForkClipboard::ProjectCopy => {
+            app.ui.project_panel.clipboard = app.session.state.project_selection.iter().map(|i| i.0).collect();
+            remember_stale_clipboard_media(app);
+            Ok(json!({"copied": app.ui.project_panel.clipboard.len()}))
+        }
+        ForkClipboard::ProjectPaste => match paste_clipboard_media(app, false) {
+            Some(r) => r,
+            None => {
+                let items: Vec<u64> =
+                    app.ui.project_panel.clipboard.iter().copied().filter(|i| app.session.project.item(filmcraft_project::ItemId(*i)).is_some()).collect();
+                if items.is_empty() {
+                    Err("the copied project items no longer exist".to_string())
+                } else {
+                    exec(app, "project.select", json!({"items": items})).and_then(|_| exec(app, "edit.duplicate", json!({"keepNames": true})))
+                }
+            }
+        },
+        ForkClipboard::CopyKeyframes => serde_json::to_value(&app.ui.keyframe_selection)
+            .map_err(|e| e.to_string())
+            .and_then(|keys| exec(app, "effects.copyKeyframes", json!({"keyframes": keys})))
+            .inspect(|_| app.session.state.effect_clipboard = None),
+        ForkClipboard::CopyEffects => {
+            let indices = crate::panels::effect_controls::selected_effect_indices(app);
+            exec(app, "effects.copy", json!({"indices": indices})).inspect(|_| app.session.state.keyframe_clipboard.clear())
+        }
+        ForkClipboard::PasteKeyframes => exec(app, "effects.pasteKeyframes", json!({})),
+        ForkClipboard::PasteEffects => exec(app, "effects.paste", json!({})),
+    };
+    if let Err(e) = &r {
+        app.ui.status = e.clone();
+    }
+    Some(r)
+}
+
 /// Tell the status bar where a project save went (File ▸ Save, Save As, Save a Copy).
 pub(crate) fn saved_status(app: &mut FilmcraftApp, id: &str, path: &str) {
     match id {
@@ -1052,6 +1141,9 @@ pub fn menu_items(app: &FilmcraftApp) -> Vec<MenuItem> {
         }
         if let Some(on) = engine_toggle(&app.session, &it.id) {
             it.checked = Some(on);
+        }
+        if fork_clipboard_route(app, &it.id).is_some() {
+            it.enabled = true;
         }
         if it.id.starts_with("view.") {
             it.checked = crate::panels::monitor_view::checked(app, &it.id).or(crate::panels::menu_dialogs::checked(app, &it.id));

@@ -260,7 +260,9 @@ pub enum Drag {
         start_a: f32,
     },
     /// Box selection, shown live: `before` is the selection when the drag began, which Shift or
-    /// Ctrl (`add`) keep; the release commits one `timeline.select`.
+    /// Ctrl (`add`) keep; the release commits one `timeline.select`. The corner the drag began at
+    /// ([`MarqueeAnchor`]) is a time, so zooming or scrolling mid-drag keeps it on the same spot of
+    /// the edit instead of the same spot of the screen.
     Marquee {
         start: MarqueeAnchor,
         before: Vec<ClipId>,

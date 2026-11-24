@@ -177,8 +177,8 @@ fn click_selects_a_transition_and_delete_removes_it() {
     assert_eq!(d.exec("sequence.inspect", json!({}))["transitionSelection"], json!([]));
 }
 
-/// Dragging a transition's end trims that end only (#224); dragging its middle slides it over the
-/// cut (Custom Start). Each drag is one undo step.
+/// Dragging a centred transition's end moves both ends, so it stays Center at Cut (#224); dragging
+/// its middle slides it over the cut (Custom Start). Each drag is one undo step.
 #[test]
 fn dragging_a_transition_end_or_middle() {
     let mut d = Driver::demo();
@@ -192,9 +192,9 @@ fn dragging_a_transition_end_or_middle() {
     let x1 = d.transition(c.id).unwrap();
     let (s1, d1) = (x1["start"].as_i64().unwrap(), x1["duration"].as_i64().unwrap());
     assert!(d1 > c.duration, "dragging the end out lengthens it: {} -> {d1}", c.duration);
-    assert_eq!(s1, c.start, "the start stays where it was");
     assert_eq!((d1 - c.duration) % frame, 0, "by whole frames");
-    assert_eq!(x1["align"], json!("custom"), "no longer centred: Custom Start");
+    assert_eq!(c.start - s1, (d1 - c.duration) / 2, "the start moves out as far as the end");
+    assert_eq!(x1["align"], json!("center"), "still Center at Cut");
     // the middle: slide it right of centre
     let (x, y, w, h, _) = d.find(&format!("timeline.transition.{}", c.id)).unwrap();
     let (mx, my) = (x + w / 2.0, y + h / 2.0);
@@ -305,7 +305,7 @@ fn transition_timeline_in_effect_controls() {
     let x1 = d.transition(c.id).unwrap();
     let (s1, d1) = (x1["start"].as_i64().unwrap(), x1["duration"].as_i64().unwrap());
     assert!(d1 > c.duration, "dragging the end out lengthens it: {} -> {d1}", c.duration);
-    assert_eq!(s1, c.start, "the start stays where it was");
+    assert_eq!(c.start - s1, (d1 - c.duration) / 2, "centred: the start moves out as far as the end");
     assert_eq!((d1 - c.duration) % frame, 0, "by whole frames");
     let (num, den) = d.rate();
     let rate = filmcraft_engine::time::FrameRate { num, den };

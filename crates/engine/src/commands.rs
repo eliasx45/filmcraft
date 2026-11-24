@@ -961,13 +961,32 @@ pub fn trim_delta(s: &Session, clip: ClipId, edge: Edge, mode: TrimMode, delta: 
 /// [`trim_delta`] for a trim that, with `linked` false (Alt held), leaves the clip's linked
 /// partners alone (#3300).
 pub fn trim_delta_linked(s: &Session, clip: ClipId, edge: Edge, mode: TrimMode, delta: Tick, linked: bool) -> Result<Tick> {
+    trim_group_delta(s, clip, &[], edge, mode, delta, linked)
+}
+
+/// [`trim_delta_linked`] for a regular trim that also moves the same edge of `others` (the rest of
+/// a multi-clip selection, as `timeline.trim`'s `clips`): the delta every clip can take.
+pub fn trim_group_delta(s: &Session, clip: ClipId, others: &[ClipId], edge: Edge, mode: TrimMode, delta: Tick, linked: bool) -> Result<Tick> {
     let q = s.active_sequence().ok_or(EngineError::NoSequence)?;
     let durations = |id: ItemId| crate::media_duration(&s.project, &s.media, id);
     let starts = |id: ItemId| crate::media_start(&s.project, id);
     let mut next = s.project.next_id;
     let ctx = edit::EditCtx { next_id: &mut next, media_duration: &durations, media_start: &starts, min_duration: q.settings.frame_rate.frame_duration() };
-    let clips = if linked { with_links(s, &[clip]) } else { vec![clip] };
-    clamp_trim_linked(q, &clips, edge, mode, delta, &ctx)
+    clamp_trim_linked(q, &trim_clips(s, clip, others, mode, linked), edge, mode, delta, &ctx)
+}
+
+/// The clips a trim of `clip` moves: it and, unless `linked` is false (Alt held), its links, plus
+/// `others` (and their links) when the trim is a regular one. A ripple trim stays on the one edit
+/// point.
+fn trim_clips(s: &Session, clip: ClipId, others: &[ClipId], mode: TrimMode, linked: bool) -> Vec<ClipId> {
+    let mut ids = vec![clip];
+    if mode == TrimMode::Regular {
+        ids.extend(others.iter().copied().filter(|o| *o != clip));
+    }
+    let mut out = if linked { with_links(s, &ids) } else { ids };
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|c| seen.insert(*c));
+    out
 }
 
 /// `clip` and, unless `p` has `"linked": false` (Alt held), its linked partners.
@@ -2348,14 +2367,18 @@ fn build() -> Vec<CommandSpec> {
             s.state.gap_selection = None;
             Ok(Value::Null)
         }),
-        cmd!("edit.duplicate", "Duplicate", ["Edit"], Some("Cmd+Shift+/"), "{}", has_project_selection, |s, _| {
+        cmd!("edit.duplicate", "Duplicate", ["Edit"], Some("Cmd+Shift+/"), r#"{"keepNames":bool?}"#, has_project_selection, |s, p| {
             let sel = s.state.project_selection.clone();
-            let ids = s.edit("Duplicate", |p, st| {
+            // Paste in the Project panel keeps the names; Duplicate adds " Copy"
+            let keep = bool_p(p, "keepNames").unwrap_or(false);
+            let ids = s.edit(if keep { "Paste" } else { "Duplicate" }, |p, st| {
                 let mut out = Vec::new();
                 for id in sel {
                     if let Some(it) = p.item(id).cloned() {
+                        // the copy lands in the original's bin
                         let bin = p.root.parent_of(id);
-                        let nid = p.add_item(&format!("{} Copy", it.name), it.label, it.kind.clone(), bin);
+                        let name = if keep { it.name.clone() } else { format!("{} Copy", it.name) };
+                        let nid = p.add_item(&name, it.label, it.kind.clone(), bin);
                         if let Some(copy) = p.item_mut(nid) {
                             copy.custom_label_color = it.custom_label_color;
                         }
@@ -3468,7 +3491,7 @@ fn build() -> Vec<CommandSpec> {
             "Trim Edit",
             [],
             None,
-            r#"{"clip":id,"edge":"in|out","mode":"regular|ripple","delta":ticks|"deltaFrames":i64,"linked":bool?}"#,
+            r#"{"clip":id,"clips":[id]?,"edge":"in|out","mode":"regular|ripple","delta":ticks|"deltaFrames":i64,"linked":bool?}"#,
             has_seq,
             |s, p| {
                 let c = clip_p(p, "clip").ok_or_else(|| bad("timeline.trim", "need `clip`"))?;
@@ -3480,7 +3503,14 @@ fn build() -> Vec<CommandSpec> {
                     .map(Tick)
                     .or_else(|| p.get("deltaFrames").and_then(Value::as_i64).map(|f| s.sequence_rate().tick_of(f)))
                     .unwrap_or_default();
-                let clips = with_links_p(s, p, c);
+                // a regular trim also moves the same edge of `clips` (a multi-clip selection), by one
+                // delta; `"linked": false` (Alt held) leaves the linked partners alone
+                let others: Vec<ClipId> = p
+                    .get("clips")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().take(100_000).filter_map(Value::as_u64).map(ClipId).collect())
+                    .unwrap_or_default();
+                let clips = trim_clips(s, c, &others, mode, bool_p(p, "linked").unwrap_or(true));
                 // a ripple trim's step records the ripple id, whichever command runs it
                 let outer = s.command_origin.clone();
                 if mode == TrimMode::Ripple {

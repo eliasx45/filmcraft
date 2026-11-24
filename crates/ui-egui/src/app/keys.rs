@@ -182,6 +182,13 @@ impl FilmcraftApp {
             // timeline clip. A transition shown in the panel is the exception: `edit.clear` removes
             // it, as it does from the Timeline, and Ripple Delete is consumed.
             if self.ui.focused == PanelKind::EffectControls && matches!(id.as_str(), "edit.clear" | "edit.rippleDelete") {
+                // fork: the selected keyframes go first, then several effects selected together
+                if let Some((cmd, params)) = crate::panels::effect_controls::delete_selection(self) {
+                    if let Err(e) = menus::invoke(self, ctx, cmd, params) {
+                        self.ui.status = e;
+                    }
+                    continue;
+                }
                 // the clips the panel shows: the selected video clip and its linked audio clip, so a
                 // selection on any row the panel displays is removable
                 let shown = crate::panels::effect_controls::selected_clips(self);
@@ -224,13 +231,39 @@ impl FilmcraftApp {
             } else {
                 json!({})
             };
+            let before = self.session.playhead();
             if let Err(e) = menus::invoke(self, ctx, &id, params) {
                 self.ui.status = e;
+            }
+            if self.session.playhead() != before {
+                self.playhead_moved_by_shortcut(ctx, &id);
             }
         }
         // Only the paste action of this pass may consume the event's image.
         self.pasted_image = None;
     }
+}
+
+impl FilmcraftApp {
+    /// A shortcut moved the playhead (fork). During playback it must win over the clock, which
+    /// would pull it straight back: like Premiere, going to an edit point (Up / Down, Shift+Up /
+    /// Shift+Down) stops on it; other jumps keep playing from the new spot.
+    pub(crate) fn playhead_moved_by_shortcut(&mut self, ctx: &egui::Context, id: &str) {
+        if !self.playback.playing {
+            return;
+        }
+        if stops_playback_on_jump(id) {
+            self.stop();
+        } else {
+            self.reanchor_playback(ctx);
+        }
+    }
+}
+
+/// Whether a shortcut that moves the playhead while playing stops playback there (going to an
+/// edit point) instead of playing on from the new spot.
+fn stops_playback_on_jump(id: &str) -> bool {
+    matches!(id, "playhead.nextEdit" | "playhead.prevEdit" | "playhead.nextEditAnyTrack" | "playhead.prevEditAnyTrack")
 }
 
 /// The windowing layer (egui-winit, and egui's web backend) reports the clipboard shortcuts as
@@ -572,3 +605,198 @@ mod exact_modifier_tests {
 #[cfg(test)]
 #[path = "keys_azerty_tests.rs"]
 mod keys_azerty_tests;
+
+#[cfg(test)]
+mod fork_rescue_key_tests {
+    //! Fork: shortcut and clipboard handling rescued from Elias's uncommitted work of Oct 2026
+    //! (docs/fork/FEATURES.md).
+    use super::FilmcraftApp;
+    use crate::dock::PanelKind;
+    use crate::menus::{self, ForkClipboard};
+    use crate::state::KeyframeRef;
+    use egui::{Event, Key, Modifiers};
+    use filmcraft_engine::Session;
+    use filmcraft_project::ClipId;
+    use filmcraft_time::Tick;
+    use serde_json::json;
+
+    fn demo() -> FilmcraftApp {
+        let mut s = Session::default();
+        s.execute("file.openDemoProject", json!({})).unwrap();
+        FilmcraftApp::new(s)
+    }
+
+    fn v1(app: &FilmcraftApp, n: usize) -> ClipId {
+        app.session.active_sequence().unwrap().video_tracks[0].items[n].id
+    }
+
+    fn effects(app: &FilmcraftApp, c: ClipId) -> Vec<String> {
+        app.session.active_sequence().unwrap().find_item(c).unwrap().1.effects.iter().map(|e| e.effect.clone()).collect()
+    }
+
+    fn index_of(app: &FilmcraftApp, c: ClipId, effect: &str) -> usize {
+        effects(app, c).iter().position(|e| e == effect).unwrap()
+    }
+
+    /// The selection references of `c`'s Scale keyframes.
+    fn scale_keys(app: &FilmcraftApp, c: ClipId) -> Vec<KeyframeRef> {
+        let it = app.session.active_sequence().unwrap().find_item(c).unwrap().1;
+        let motion = it.effects.iter().position(|e| e.effect == "motion").unwrap();
+        let param = &it.effects[motion].params["scale"];
+        param.keyframes.iter().map(|k| KeyframeRef { clip: c.0, effect: motion, param: "scale".into(), mask: None, time: k.time }).collect()
+    }
+
+    fn add_scale_keys(app: &mut FilmcraftApp, c: ClipId, seconds: &[f64]) {
+        let start = app.session.active_sequence().unwrap().find_item(c).unwrap().1.start;
+        for sec in seconds {
+            app.session.execute("playhead.set", json!({"time": (start + Tick::from_seconds_f64(*sec)).0})).unwrap();
+            app.session.execute("effects.addKeyframe", json!({"clip": c.0, "effect": "motion", "param": "scale"})).unwrap();
+        }
+    }
+
+    fn cmd() -> Modifiers {
+        if cfg!(target_os = "macos") { Modifiers::MAC_CMD | Modifiers::COMMAND } else { Modifiers::CTRL | Modifiers::COMMAND }
+    }
+
+    fn fired(app: &mut FilmcraftApp, panel: PanelKind, key: Key, modifiers: Modifiers) -> Vec<String> {
+        app.bindings = menus::bindings(app);
+        app.ui.focused = panel;
+        let mut input = egui::InputState::default();
+        input.modifiers = modifiers;
+        input.events = vec![Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers }];
+        app.match_shortcuts(&mut input, false, false, false)
+    }
+
+    /// Cmd+Alt+V is Paste Attributes, never Paste, in FilmCraft's keys and Elias's. The WIP fixed
+    /// this with its own key matching (egui ignored the extra Alt); the exact chord matching
+    /// upstream added since (`menus::chord_held`) does it now.
+    #[test]
+    fn cmd_alt_v_is_paste_attributes_not_paste() {
+        let mut app = FilmcraftApp::new(Session::default());
+        assert_eq!(fired(&mut app, PanelKind::Timeline, Key::V, cmd() | Modifiers::ALT), ["edit.pasteAttributes"]);
+        assert_eq!(fired(&mut app, PanelKind::Timeline, Key::V, cmd()), ["edit.paste"]);
+        app.session.shortcuts.load_preset(filmcraft_engine::shortcuts::ELIAS_PRESET).unwrap();
+        for panel in [PanelKind::Timeline, PanelKind::Project, PanelKind::EffectControls] {
+            assert_eq!(fired(&mut app, panel, Key::V, cmd() | Modifiers::ALT), ["edit.pasteAttributes"], "{panel:?}");
+        }
+        assert_eq!(fired(&mut app, PanelKind::Timeline, Key::V, Modifiers::SHIFT), ["edit.pasteAttributes"], "his Shift+V still works");
+    }
+
+    /// A shortcut that moves the playhead while playing wins over the clock, which used to pull
+    /// it straight back: playback goes on from the new spot.
+    #[test]
+    fn a_shortcut_jump_while_playing_plays_on_from_there() {
+        let ctx = egui::Context::default();
+        let mut app = demo();
+        app.session.set_playhead(Tick::from_seconds_f64(3.0));
+        app.set_now_for_test(10.0);
+        app.play(1.0);
+        // the preroll is over and the clock runs
+        app.playback.preroll = None;
+        app.playback.anchor_time = 10.0;
+        app.set_now_for_test(11.0);
+        app.fire_shortcuts(&ctx, vec!["playhead.start".into()]);
+        assert!(app.playback.playing, "it keeps playing");
+        assert_eq!(app.session.playhead(), Tick::ZERO);
+        assert_eq!(app.playback.anchor_tick, Tick::ZERO, "from the new spot");
+        assert_eq!(app.playback.anchor_time, 11.0);
+    }
+
+    /// Going to an edit point (Up / Down) while playing stops on it, as in Premiere.
+    #[test]
+    fn going_to_an_edit_point_while_playing_stops_on_it() {
+        let ctx = egui::Context::default();
+        let mut app = demo();
+        app.session.set_playhead(Tick::from_seconds_f64(0.5));
+        app.set_now_for_test(10.0);
+        app.play(1.0);
+        app.playback.preroll = None;
+        let before = app.session.playhead();
+        app.fire_shortcuts(&ctx, vec!["playhead.nextEdit".into()]);
+        let edit = app.session.playhead();
+        assert!(edit > before, "it went to the next edit");
+        assert!(!app.playback.playing, "and stopped there");
+        assert_eq!(app.session.playhead(), edit);
+    }
+
+    /// Delete in Effect Controls removes the selected keyframes first, then several effects
+    /// selected together (Cmd-click); Motion stays and the clip is never deleted.
+    #[test]
+    fn delete_in_effect_controls_takes_keyframes_then_the_selected_effects() {
+        let ctx = egui::Context::default();
+        let mut app = demo();
+        let a = v1(&app, 0);
+        app.session.execute("timeline.select", json!({"clips": [a.0]})).unwrap();
+        add_scale_keys(&mut app, a, &[0.5, 1.0]);
+        app.ui.focused = PanelKind::EffectControls;
+        app.ui.keyframe_selection = scale_keys(&app, a);
+        assert_eq!(app.ui.keyframe_selection.len(), 2);
+        app.fire_shortcuts(&ctx, vec!["edit.clear".into()]);
+        assert!(scale_keys(&app, a).is_empty(), "the keyframes went");
+        assert!(app.ui.keyframe_selection.is_empty());
+        assert!(app.session.active_sequence().unwrap().find_item(a).is_some(), "the clip stays");
+        for e in ["gaussian_blur", "tint"] {
+            app.session.execute("effects.apply", json!({"clips": [a.0], "effect": e})).unwrap();
+        }
+        app.session.execute("effects.select", json!({"clip": a.0, "effect": "gaussian_blur"})).unwrap();
+        app.ui.effect_multi = (a.0, vec![index_of(&app, a, "tint")]);
+        app.fire_shortcuts(&ctx, vec!["edit.clear".into()]);
+        let left = effects(&app, a);
+        assert!(!left.contains(&"gaussian_blur".to_string()) && !left.contains(&"tint".to_string()), "{left:?}");
+        assert!(left.contains(&"motion".to_string()));
+        assert!(app.session.active_sequence().unwrap().find_item(a).is_some(), "the clip stays");
+        app.session.undo();
+        assert!(effects(&app, a).contains(&"tint".to_string()), "one undo brings both back");
+        assert!(effects(&app, a).contains(&"gaussian_blur".to_string()));
+    }
+
+    /// Copy in Effect Controls copies the selected effect (or the selected keyframes), Paste puts
+    /// it on the selected clips; a timeline Copy goes back to copying clips. The menus enable Copy
+    /// and Paste for these.
+    #[test]
+    fn copy_and_paste_go_to_effects_and_keyframes() {
+        let ctx = egui::Context::default();
+        let mut app = demo();
+        let (a, b) = (v1(&app, 0), v1(&app, 1));
+        app.session.execute("effects.apply", json!({"clips": [a.0], "effect": "tint"})).unwrap();
+        app.session.execute("timeline.select", json!({"clips": [a.0]})).unwrap();
+        app.session.execute("effects.select", json!({"clip": a.0, "effect": "tint"})).unwrap();
+        app.ui.focused = PanelKind::EffectControls;
+        assert_eq!(menus::fork_clipboard_route(&app, "edit.copy"), Some(ForkClipboard::CopyEffects));
+        assert!(menus::menu_items(&app).iter().any(|i| i.id == "edit.copy" && i.enabled));
+        menus::invoke(&mut app, &ctx, "edit.copy", json!({})).unwrap();
+        assert!(app.session.state.effect_clipboard.is_some());
+        app.session.execute("timeline.select", json!({"clips": [b.0]})).unwrap();
+        app.ui.focused = PanelKind::Timeline;
+        assert_eq!(menus::fork_clipboard_route(&app, "edit.paste"), Some(ForkClipboard::PasteEffects));
+        assert!(menus::menu_items(&app).iter().any(|i| i.id == "edit.paste" && i.enabled));
+        let clips = app.session.active_sequence().unwrap().video_tracks[0].items.len();
+        menus::invoke(&mut app, &ctx, "edit.paste", json!({})).unwrap();
+        assert!(effects(&app, b).contains(&"tint".to_string()), "Paste put the effect on B");
+        assert_eq!(app.session.active_sequence().unwrap().video_tracks[0].items.len(), clips, "and pasted no clip");
+        // selected keyframes win over the selected effect
+        add_scale_keys(&mut app, a, &[0.5]);
+        app.session.execute("timeline.select", json!({"clips": [a.0]})).unwrap();
+        app.session.execute("effects.select", json!({"clip": a.0, "effect": "tint"})).unwrap();
+        app.ui.focused = PanelKind::EffectControls;
+        app.ui.keyframe_selection = scale_keys(&app, a);
+        assert_eq!(menus::fork_clipboard_route(&app, "edit.copy"), Some(ForkClipboard::CopyKeyframes));
+        menus::invoke(&mut app, &ctx, "edit.copy", json!({})).unwrap();
+        assert_eq!(app.session.state.keyframe_clipboard.len(), 1);
+        assert!(app.session.state.effect_clipboard.is_none());
+        assert_eq!(menus::fork_clipboard_route(&app, "edit.paste"), Some(ForkClipboard::PasteKeyframes));
+        // a timeline Copy copies clips again and forgets the effects and keyframes
+        app.ui.focused = PanelKind::Timeline;
+        app.ui.keyframe_selection.clear();
+        menus::invoke(&mut app, &ctx, "edit.copy", json!({})).unwrap();
+        assert!(app.session.state.keyframe_clipboard.is_empty() && app.session.state.effect_clipboard.is_none());
+        assert!(!app.session.state.clipboard.is_empty(), "the clip is on the clipboard");
+        assert_eq!(menus::fork_clipboard_route(&app, "edit.paste"), None);
+        // automation's engine.execute keeps the engine's own Copy
+        app.ui.focused = PanelKind::EffectControls;
+        app.engine_call = true;
+        menus::invoke_command(&mut app, &ctx, "edit.copy", json!({})).unwrap();
+        app.engine_call = false;
+        assert!(app.session.state.effect_clipboard.is_none());
+    }
+}

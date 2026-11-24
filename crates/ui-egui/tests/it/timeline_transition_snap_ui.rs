@@ -50,15 +50,16 @@ fn span(part: &str, dx: f32, playhead: i64, on: bool) -> (i64, i64) {
 }
 
 /// An end, or the whole transition, dragged to one frame from the playhead lands on it. 15.5 px
-/// is 6 frames.
+/// is 6 frames. The dissolve is centred on its cut, so an end dragged moves the other one as far
+/// the other way and it stays Center at Cut (fork).
 #[test]
 fn dragging_a_transition_snaps_its_edges_to_the_playhead() {
     // the end, dragged out to 69f with the playhead at 70f
-    assert_eq!(span(".out", 15.5, 70, true), (33, 70), "the end snaps to the playhead");
-    assert_eq!(span(".out", 15.5, 70, false), (33, 69), "snapping off: the raw frame");
+    assert_eq!(drag_transition(".out", 15.5, 70, true), (26, 70, "center".to_owned()), "the end snaps to the playhead, still centred");
+    assert_eq!(span(".out", 15.5, 70, false), (27, 69), "snapping off: the raw frame");
     // the start, dragged out to 27f with the playhead at 26f
-    assert_eq!(span(".in", -15.5, 26, true), (26, 63), "the start snaps to the playhead");
-    assert_eq!(span(".in", -15.5, 26, false), (27, 63), "snapping off: the raw frame");
+    assert_eq!(span(".in", -15.5, 26, true), (26, 70), "the start snaps to the playhead");
+    assert_eq!(span(".in", -15.5, 26, false), (27, 69), "snapping off: the raw frame");
     // the whole transition, moved right to 39..69f, with the playhead at 40f by its start
     assert_eq!(span("", 15.5, 40, true), (40, 70), "the moved start snaps to the playhead");
     assert_eq!(span("", 15.5, 40, false), (39, 69), "snapping off: the raw frame");
@@ -82,10 +83,11 @@ fn a_moved_transition_snaps_the_end_nearer_its_target() {
 
 /// An end dragged near the end of its clip snaps there, not to the playhead just past it (and
 /// further away): to 94f (77.7 px, 31 frames) with the clip ending at 96f and the playhead at 97f.
+/// Centred, the start moves out as far (fork).
 #[test]
 fn a_transition_end_snaps_to_its_clips_end_before_the_playhead_past_it() {
-    assert_eq!(span(".out", 77.7, 97, true), (33, 96), "stops at the clip's end");
-    assert_eq!(span(".out", 77.7, 97, false), (33, 94), "snapping off: the raw frame");
+    assert_eq!(span(".out", 77.7, 97, true), (0, 96), "stops at the clip's end");
+    assert_eq!(span(".out", 77.7, 97, false), (2, 94), "snapping off: the raw frame");
 }
 
 /// The end of a Start at Cut transition (48..60f) dragged to 50f (-25.3 px, 10 frames) passes
