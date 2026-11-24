@@ -7,9 +7,9 @@
 //! Right of the settings, as in Premiere, is the transition's own timeline (#577): a time ruler over
 //! the cut, the outgoing clip (A) above, the incoming clip (B) below and the transition between
 //! them. Dragging the transition's middle slides it over the cut; dragging one of its ends changes
-//! its duration from that end, the other staying put (the Timeline's rules,
-//! [`trn::drag_span`]); each drag is one undo step. Clicking or dragging the ruler moves the
-//! playhead. The divider between the settings and the timeline is the clip view's.
+//! its duration, keeping a Center at Cut one centred and otherwise the other end put (the
+//! Timeline's rules, [`trn::drag_span`]); each drag is one undo step. Clicking or dragging the
+//! ruler moves the playhead. The divider between the settings and the timeline is the clip view's.
 //!
 //! Dragging the cut line, over the transition or where it crosses clip A or B, moves the cut and
 //! the transition together, as Premiere's Move a cut and transition together describes it: one

@@ -283,6 +283,8 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             // Show Only Keyframed Properties (⇧F9 for Elias): only the effects with keyframes, and
             // in them only the animated properties and masks
             let keyframed_only = app.ui.ec_keyframed_only;
+            let fx_drag_id = egui::Id::unique("ec-effect-drag");
+            let mut headers: Vec<(usize, Rect)> = Vec::new();
             for idx in order {
                 let e = &it.effects[idx];
                 let Some(def) = e.def() else { continue };
@@ -299,8 +301,8 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 };
                 let key = format!("{}:{}", clip.0, idx);
                 let open = !app.ui.collapsed_fx.contains(&key);
-                let selected = app.session.state.selected_effect.as_ref().is_some_and(|s| s.clip == clip && s.index(&it.effects) == Some(idx));
-                let (r, resp) = bui.allocate_exact_size(vec2(body.width(), ROW_H), Sense::click());
+                let (primary, selected) = effect_selection(app, clip, &it.effects, idx);
+                let (r, resp) = effect_header_row(bui, body.width(), clip, idx, def.intrinsic, fx_drag_id, &mut headers);
                 if selected {
                     bui.painter().rect_filled(crate::panels::effect_controls::row_fill(r), 0.0, t.row_selected);
                 } else if resp.hovered() {
@@ -345,7 +347,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                         app.ui.collapsed_fx.retain(|k| *k != key);
                     }
                 } else if resp.clicked() && !fxresp.clicked() && !rresp.clicked() {
-                    actions.push(("effects.select".into(), json!({"clip": clip.0, "effect": idx})));
+                    click_effect_header(app, bui.input(|i| i.modifiers), clip, idx, primary, &mut actions);
                 }
                 let mut save_preset = false;
                 let fx_id = e.effect.clone();
@@ -399,6 +401,8 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     crate::panels::masks::effect_rows(app, bui, body, clip, idx, e, mt_now, &mut actions, &lane, &lx, it, &mut keys);
                 }
             }
+            // an effect header being dragged: a line shows where it lands, release moves it
+            drag_effect_header(bui, fx_drag_id, clip, &headers, body, lane, t.accent, &mut actions);
         }
     });
     let _ = scroll_out;
@@ -826,6 +830,139 @@ const EASY_EASE: &str = "keyframes.easyEase";
 /// so 1 / 2 keep their application meaning (camera select, step) then.
 pub fn eases_keyframes(id: &str) -> bool {
     matches!(id, EASE_IN | EASE_OUT | EASY_EASE)
+}
+
+/// The selected effect's index on `clip` (Effect Controls' primary selection), and whether effect
+/// `idx` is selected, as that one or one added with Cmd/Shift-click (fork).
+fn effect_selection(app: &FilmcraftApp, clip: ClipId, effects: &[EffectInstance], idx: usize) -> (Option<usize>, bool) {
+    let primary = app.session.state.selected_effect.as_ref().filter(|s| s.clip == clip).and_then(|s| s.index(effects));
+    let multi = app.ui.effect_multi.0 == clip.0 && app.ui.effect_multi.1.contains(&idx);
+    (primary, primary == Some(idx) || multi)
+}
+
+/// An effect's header row. An added effect's header drags to change the order (fork): it is
+/// listed in `headers` and a drag begun on it is remembered under `drag_id`. The fixed effects
+/// (Motion, Opacity…) stay on top and only click.
+fn effect_header_row(
+    bui: &mut egui::Ui,
+    width: f32,
+    clip: ClipId,
+    idx: usize,
+    intrinsic: bool,
+    drag_id: egui::Id,
+    headers: &mut Vec<(usize, Rect)>,
+) -> (Rect, egui::Response) {
+    let sense = if intrinsic { Sense::click() } else { Sense::click_and_drag() };
+    let (r, resp) = bui.allocate_exact_size(vec2(width, ROW_H), sense);
+    if !intrinsic {
+        headers.push((idx, r));
+        if resp.drag_started() {
+            bui.ctx().data_mut(|d| d.insert_temp(drag_id, (clip.0, idx)));
+        }
+    }
+    (r, resp)
+}
+
+/// A click on an effect's header (fork): Cmd-click adds the effect to the selection or takes it
+/// out, Shift-click selects the run from the selected one (for Copy and Delete), a plain click
+/// selects just this one. Selecting effects deselects keyframes, so Copy takes the effects.
+fn click_effect_header(app: &mut FilmcraftApp, mods: egui::Modifiers, clip: ClipId, idx: usize, primary: Option<usize>, actions: &mut Vec<(String, Value)>) {
+    app.ui.keyframe_selection.clear();
+    let multi = &mut app.ui.effect_multi;
+    if multi.0 != clip.0 {
+        *multi = (clip.0, Vec::new());
+    }
+    match primary {
+        Some(p) if mods.command && p != idx => {
+            if let Some(at) = multi.1.iter().position(|i| *i == idx) {
+                multi.1.remove(at);
+            } else {
+                multi.1.push(idx);
+            }
+        }
+        Some(p) if mods.shift => multi.1 = (p.min(idx)..=p.max(idx)).filter(|i| *i != p).collect(),
+        _ => {
+            multi.1.clear();
+            actions.push(("effects.select".into(), json!({"clip": clip.0, "effect": idx})));
+        }
+    }
+}
+
+/// An added effect's header dragged in the list (fork): a line shows where it lands among
+/// `headers` (index, rect), and the release over the panel moves it there (`effects.reorder`).
+#[allow(clippy::too_many_arguments)]
+fn drag_effect_header(
+    bui: &egui::Ui,
+    drag_id: egui::Id,
+    clip: ClipId,
+    headers: &[(usize, Rect)],
+    body: Rect,
+    lane: Rect,
+    accent: Color32,
+    actions: &mut Vec<(String, Value)>,
+) {
+    let Some((dclip, from)) = bui.ctx().data(|d| d.get_temp::<(u64, usize)>(drag_id)) else { return };
+    if dclip != clip.0 {
+        return;
+    }
+    let Some(p) = bui.ctx().pointer_latest_pos() else {
+        bui.ctx().data_mut(|d| d.remove::<(u64, usize)>(drag_id));
+        return;
+    };
+    let end_y = bui.min_rect().max.y;
+    let target = headers.iter().find(|(_, r)| r.center().y > p.y).copied();
+    let y = target.map_or(end_y, |(_, r)| r.min.y);
+    let x = headers.first().map_or(body.min.x, |(_, r)| r.min.x);
+    bui.painter().line_segment([pos2(x, y), pos2(lane.max.x, y)], Stroke::new(2.0, accent));
+    if bui.input(|i| i.pointer.any_down()) {
+        bui.ctx().request_repaint();
+        return;
+    }
+    // released over the panel: it moves; outside: nothing moves
+    if body.contains(p) {
+        let mut params = json!({"clip": clip.0, "from": from});
+        if let Some((before, _)) = target {
+            params["before"] = json!(before);
+        }
+        actions.push(("effects.reorder".into(), params));
+    }
+    bui.ctx().data_mut(|d| d.remove::<(u64, usize)>(drag_id));
+}
+
+/// The effects Copy takes in this panel (fork): the selected effect and those added to it with
+/// Cmd/Shift-click on the same clip, in list order.
+pub(crate) fn selected_effect_indices(app: &FilmcraftApp) -> Vec<usize> {
+    let Some(sel) = app.session.state.selected_effect.as_ref() else { return Vec::new() };
+    let Some((_, it)) = app.session.active_sequence().and_then(|q| q.find_item(sel.clip)) else { return Vec::new() };
+    let mut indices: Vec<usize> = sel.index(&it.effects).into_iter().collect();
+    if app.ui.effect_multi.0 == sel.clip.0 {
+        indices.extend(app.ui.effect_multi.1.iter().copied().filter(|i| *i < it.effects.len()));
+    }
+    indices.sort_unstable();
+    indices.dedup();
+    indices
+}
+
+/// What Delete (Clear, Ripple Delete) removes in this panel before the selected effect or mask
+/// (fork): the selected keyframes, else the effects selected with Cmd/Shift-click together with
+/// the selected one (Motion and the other fixed effects stay). Only on a clip the panel shows; a
+/// stale selection removes nothing. None: the panel's usual Delete applies.
+pub(crate) fn delete_selection(app: &mut FilmcraftApp) -> Option<(&'static str, Value)> {
+    let shown = selected_clips(app);
+    if !app.ui.keyframe_selection.is_empty() {
+        let keys: Vec<&KeyframeRef> = app.ui.keyframe_selection.iter().filter(|k| shown.iter().any(|(c, _, _)| c.0 == k.clip)).collect();
+        let keys = serde_json::to_value(keys).ok()?;
+        app.ui.keyframe_selection.clear();
+        return Some(("effects.deleteKeyframes", json!({"keyframes": keys})));
+    }
+    let sel = app.session.state.selected_effect.as_ref()?;
+    if app.ui.effect_multi.0 != sel.clip.0 || app.ui.effect_multi.1.is_empty() || !shown.iter().any(|(c, _, _)| *c == sel.clip) {
+        return None;
+    }
+    let clip = sel.clip.0;
+    let indices = selected_effect_indices(app);
+    app.ui.effect_multi.1.clear();
+    Some(("effects.removeMany", json!({"clip": clip, "indices": indices})))
 }
 
 /// An easing command's key as the menu shows it: the Effect Controls one, else the application's.

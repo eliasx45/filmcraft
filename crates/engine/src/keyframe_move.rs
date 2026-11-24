@@ -75,13 +75,12 @@ pub(crate) fn move_many(s: &mut Session, p: &Value) -> Result<Value> {
         if !speed.is_finite() || speed == 0.0 || it.duration < frame {
             return Err(bad(COMMAND, "clip has no movable keyframe range"));
         }
+        // A key outside the visible range (e.g. on the clip's out point, or left there by a trim)
+        // may move anywhere between where it is and the visible range, never further out.
         let a = it.moving_source_time_at(it.start);
         let b = it.moving_source_time_at(it.end() - frame);
-        if key.time < a.min(b) || key.time > a.max(b) {
-            return Err(bad(COMMAND, "keyframe is outside the visible clip range"));
-        }
-        let da = (a - key.time).0 as f64 / speed;
-        let db = (b - key.time).0 as f64 / speed;
+        let da = (a.min(b).min(key.time) - key.time).0 as f64 / speed;
+        let db = (a.max(b).max(key.time) - key.time).0 as f64 / speed;
         low = low.max(da.min(db).ceil() as i64);
         high = high.min(da.max(db).floor() as i64);
         saved.push((k.clone(), speed));
@@ -399,6 +398,26 @@ mod tests {
         p["interpolation"] = json!("Ease In");
         s.execute(SET, p).unwrap();
         assert_eq!(values(&s, &keys[0])[0].interp, Interpolation::EaseIn);
+    }
+
+    #[test]
+    fn keys_past_the_visible_range_move_back_into_it() {
+        let (mut s, mut keys) = fixture();
+        let clip = ClipId(keys[0]["clip"].as_u64().unwrap());
+        // trim the clip so scale's 1 s key sits on its out point, past the last visible frame
+        let out = Tick(keys[1]["time"].as_i64().unwrap());
+        s.edit_sequence("test trim", |q, _, _| {
+            let it = q.find_item_mut(clip).unwrap().1;
+            it.duration = out - it.source_in;
+            Ok(())
+        })
+        .unwrap();
+        let key = keys.remove(1);
+        let right = s.execute(COMMAND, json!({"keyframes":[key.clone()],"delta":i64::MAX})).unwrap();
+        assert_eq!(right["delta"], 0, "it cannot move further out");
+        let left = Tick::from_seconds_f64(0.25).0;
+        let result = s.execute(COMMAND, json!({"keyframes":[key.clone()],"delta":-left})).unwrap();
+        assert_eq!(result["keyframes"][0]["time"].as_i64().unwrap(), out.0 - left);
     }
 
     #[test]

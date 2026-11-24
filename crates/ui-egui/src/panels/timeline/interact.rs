@@ -44,10 +44,16 @@ pub(super) fn preview_drag(
                 edited.insert(*clip, e);
             }
         }
-        Drag::Trim { clip, edge, delta, linked, .. } => {
-            let ids = if *linked { filmcraft_engine::commands::with_links(&app.session, &[*clip]) } else { vec![*clip] };
+        Drag::Trim { clip, edge, mode, delta, linked, .. } => {
+            // the rest of a multi-clip selection trims with it (fork)
+            let mut ids = vec![*clip];
+            ids.extend(trim_others(app, *clip, *mode));
+            let ids = if *linked { filmcraft_engine::commands::with_links(&app.session, &ids) } else { ids };
             for c in ids {
-                if let Some((_, it)) = seq.find_item(c) {
+                // a clip on a locked track keeps its edge, as the trim on release skips it
+                if let Some((tid, it)) = seq.find_item(c)
+                    && !seq.track(tid).is_some_and(|t| t.locked)
+                {
                     moved(it, *edge, *delta);
                 }
             }
@@ -100,6 +106,23 @@ pub(super) fn preview_drag(
         }
         _ => {}
     }
+}
+
+/// The other clips a regular trim drag of `clip` takes with it (fork): the rest of the selection
+/// when `clip` is part of it, so dragging an edge of one of several selected clips trims the same
+/// edge of all of them by one delta. A ripple trim stays on the edit point it grabbed.
+pub(super) fn trim_others(app: &FilmcraftApp, clip: ClipId, mode: filmcraft_edit::TrimMode) -> Vec<ClipId> {
+    let sel = &app.session.state.selection;
+    if mode != filmcraft_edit::TrimMode::Regular || !sel.contains(&clip) {
+        return Vec::new();
+    }
+    let mut out: Vec<ClipId> = Vec::new();
+    for c in sel.iter().copied().filter(|c| *c != clip) {
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// The transition a clip drag will leave behind, by the same rule `edit::move_items` applies:
@@ -757,9 +780,14 @@ fn drag_update(app: &mut FilmcraftApp, ui: &mut egui::Ui, resp: &egui::Response,
             }
             Drag::Trim { clip, edge, mode, from, linked, .. } => seq.find_item(clip).map(|(_, it)| {
                 let base = if edge == filmcraft_edit::Edge::In { it.start } else { it.end() };
-                let target = snap(app, seq, layout, rate.snap_nearest(base + (t_here - from)), &[clip]);
-                // stop at the end of the media (or the neighbour), as the trim on release will (#653)
-                let delta = filmcraft_engine::commands::trim_delta_linked(&app.session, clip, edge, mode, target - base, linked).unwrap_or(target - base);
+                let others = trim_others(app, clip, mode);
+                let mut skip = vec![clip];
+                skip.extend(others.iter().copied());
+                let target = snap(app, seq, layout, rate.snap_nearest(base + (t_here - from)), &skip);
+                // stop at the end of the media (or the neighbour) of every trimmed clip, as the trim
+                // on release will (#653)
+                let delta =
+                    filmcraft_engine::commands::trim_group_delta(&app.session, clip, &others, edge, mode, target - base, linked).unwrap_or(target - base);
                 Drag::Trim { clip, edge, mode, delta, from, linked }
             }),
             Drag::Remix { clip, from, .. } => seq.find_item(clip).map(|(_, it)| {
@@ -822,8 +850,10 @@ fn drag_update(app: &mut FilmcraftApp, ui: &mut egui::Ui, resp: &egui::Response,
             Drag::Volume(v) => Some(Drag::Volume(crate::panels::timeline_volume::drag(app, ui, seq, layout, v, p.y))),
             Drag::Marquee { start, before, before_captions, add, individual } => {
                 let r = start.rect_to(layout, p);
-                ui.painter().rect_filled(r, 0.0, Color32::from_white_alpha(18));
-                ui.painter().rect_stroke(r, 0.0, Stroke::new(1.0, Color32::from_white_alpha(140)), StrokeKind::Inside);
+                // the corner may have gone off screen after a zoom out: keep the box off the headers
+                let painter = ui.painter().with_clip_rect(layout.content.intersect(ui.clip_rect()));
+                painter.rect_filled(r, 0.0, Color32::from_white_alpha(18));
+                painter.rect_stroke(r, 0.0, Stroke::new(1.0, Color32::from_white_alpha(140)), StrokeKind::Inside);
                 // the clips in the box are selected as it grows and shrinks; only the release runs
                 // the command, so the drag is one selection change
                 let mut sel = if add { before.clone() } else { Vec::new() };
@@ -896,27 +926,41 @@ fn commit_drag(app: &mut FilmcraftApp, ctx: &egui::Context, resp: &egui::Respons
                     let moves: Vec<Value> = clips
                         .iter()
                         .filter(|c| seen.insert(**c))
-                        .filter_map(|c| seq.find_item(*c).map(|(tid, it)| json!({"clip": c.0, "track": to(tid), "time": (it.start + offset).max(Tick::ZERO).0})))
+                        .filter_map(|c| {
+                            seq.find_item(*c).map(|(tid, it)| json!({"clip": c.0, "track": to(tid), "time": (it.start + offset).max(Tick::ZERO).0}))
+                        })
                         .collect();
                     // Option held while dropping copies (Premiere: Option-drag duplicates)
                     let copying = copy || mods.alt;
                     let captions = track_select_drag_captions(app, copying, mods.command);
-                    Some(app.session.execute("timeline.move", json!({"moves": moves, "insert": mods.command, "linked": false, "copy": copying, "captions": captions})))
+                    Some(
+                        app.session
+                            .execute("timeline.move", json!({"moves": moves, "insert": mods.command, "linked": false, "copy": copying, "captions": captions})),
+                    )
                 }
-                Drag::Trim { clip, edge, mode, delta, linked, .. } if delta != Tick::ZERO => Some(app.session.execute(
-                    "timeline.trim",
-                    json!({"clip": clip.0, "edge": if edge == filmcraft_edit::Edge::In {"in"} else {"out"}, "mode": if mode == filmcraft_edit::TrimMode::Ripple {"ripple"} else {"regular"}, "delta": delta.0, "linked": linked}),
+                Drag::Trim { clip, edge, mode, delta, linked, .. } if delta != Tick::ZERO => {
+                    let others: Vec<u64> = trim_others(app, clip, mode).iter().map(|c| c.0).collect();
+                    Some(app.session.execute(
+                        "timeline.trim",
+                        json!({"clip": clip.0, "clips": others, "edge": if edge == filmcraft_edit::Edge::In {"in"} else {"out"}, "mode": if mode == filmcraft_edit::TrimMode::Ripple {"ripple"} else {"regular"}, "delta": delta.0, "linked": linked}),
+                    ))
+                }
+                Drag::Stretch { clip, edge, delta, linked, .. } if delta != Tick::ZERO => Some(app.session.execute(
+                    "timeline.rateStretch",
+                    json!({"clip": clip.0, "edge": if edge == filmcraft_edit::Edge::In {"in"} else {"out"}, "delta": delta.0, "linked": linked}),
                 )),
-                Drag::Stretch { clip, edge, delta, linked, .. } if delta != Tick::ZERO => Some(app.session.execute("timeline.rateStretch", json!({"clip": clip.0, "edge": if edge == filmcraft_edit::Edge::In {"in"} else {"out"}, "delta": delta.0, "linked": linked}))),
                 Drag::Remix { clip, delta, .. } if delta != Tick::ZERO => {
                     let d = seq.find_item(clip).map(|(_, it)| it.duration + delta).unwrap_or(Tick::ZERO);
                     Some(app.session.execute("clip.remix", json!({"clip": clip.0, "duration": d.0})))
                 }
-                Drag::Roll { left, right, delta, .. } if delta != Tick::ZERO => Some(app.session.execute("timeline.roll", json!({"left": left.0, "right": right.0, "delta": delta.0}))),
+                Drag::Roll { left, right, delta, .. } if delta != Tick::ZERO => {
+                    Some(app.session.execute("timeline.roll", json!({"left": left.0, "right": right.0, "delta": delta.0})))
+                }
                 Drag::Slip { clip, delta, .. } if delta != Tick::ZERO => Some(app.session.execute("timeline.slip", json!({"clip": clip.0, "delta": delta.0}))),
                 Drag::Slide { clip, delta } if delta != Tick::ZERO => Some(app.session.execute("timeline.slide", json!({"clip": clip.0, "delta": delta.0}))),
                 Drag::Transition { id, start, duration, .. } => {
-                    let moved = seq.all_tracks().find_map(|tr| tr.transitions.iter().find(|x| x.id == id)).is_some_and(|x| (x.start, x.duration) != (start, duration));
+                    let moved =
+                        seq.all_tracks().find_map(|tr| tr.transitions.iter().find(|x| x.id == id)).is_some_and(|x| (x.start, x.duration) != (start, duration));
                     moved.then(|| app.session.execute("sequence.setTransition", json!({"transition": id.0, "start": start.0, "duration": duration.0})))
                 }
                 Drag::WorkArea { start, end, .. } => {

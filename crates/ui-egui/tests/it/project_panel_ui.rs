@@ -1816,3 +1816,85 @@ fn new_items_land_in_the_bin_of_the_panel_they_were_made_in() {
     let id = newest(&mut d);
     assert_eq!(parent(&mut d, id), Some(filmcraft_project::BinId(other)), "no bin: the shown one");
 }
+
+/// [`project_driver`] stepping at 60 frames a second: the default quarter-second step puts the
+/// two clicks of a double-click (one synthetic pointer event a frame) too far apart for egui.
+fn project_driver_60fps() -> Driver {
+    let mut session = Session::default();
+    session.execute("file.openDemoProject", json!({})).expect("demo project");
+    let (tx, rx) = channel();
+    let app = FilmcraftApp::new(session).with_control(rx);
+    let harness = Harness::builder().with_size(egui::vec2(1600.0, 980.0)).with_step_dt(1.0 / 60.0).with_max_steps(10_000).build_eframe(move |_cc| app);
+    let mut d = Driver { harness, tx, snapshots: None };
+    d.frames(4);
+    d.ok("ui.panel.show", json!({"panel": "Project"}));
+    d.ok("ui.set", json!({"focused": "Project"}));
+    d.ok("ui.menu.invoke", json!({"id": "window.maximizeFrame"}));
+    d.frames(3);
+    d
+}
+
+/// Fork: a double-click on an item's name renames it at once, like Enter; a double-click on
+/// another of its columns still opens it in the Source monitor.
+#[test]
+fn double_clicking_a_name_renames_and_another_column_opens() {
+    let mut d = project_driver_60fps();
+    d.exec("project.view.set", json!({"view": "list"}));
+    let (bin, items) = d.footage();
+    d.frames(2);
+    d.click(&format!("project.bin.{bin}.toggle"));
+    let row = format!("project.item.{}", items[0]);
+    d.wait_for(&row);
+    d.ok("ui.set", json!({"focused": "Project"}));
+    d.app().session.state.source_item = None;
+    let [_, y, _, h] = d.rect(&row);
+    let y = y + h / 2.0;
+    let [fx, _, fw, _] = d.rect("project.list.header.Frame Rate");
+    d.exec("project.select", json!({"items": [items[0]]}));
+    d.frames(30);
+    // the Frame Rate column: it opens
+    d.ok("ui.click", json!({"x": fx + fw / 2.0, "y": y, "count": 2}));
+    d.frames(3);
+    assert!(d.app().ui.project_panel.rename.is_none(), "another column does not rename");
+    assert_eq!(d.app().session.state.source_item, Some(ItemId(items[0])), "it opens the item");
+    // half a second later, or egui counts the next clicks as a triple click
+    d.frames(30);
+    // opening it showed the Source monitor beside the panel (#3669): the rows moved
+    d.ok("ui.set", json!({"focused": "Project"}));
+    d.app().session.state.source_item = None;
+    d.frames(30);
+    d.wait_for(&row);
+    let [_, y, _, h] = d.rect(&row);
+    let [nx, _, nw, _] = d.rect("project.list.header.Name");
+    // the name: it is edited at once, not a third of a second later as a slow second click is
+    d.ok("ui.click", json!({"x": nx + nw * 0.6, "y": y + h / 2.0, "count": 2}));
+    d.frames(3);
+    assert_eq!(d.app().ui.project_panel.rename.as_ref().and_then(|r| r.item), Some(items[0]), "the name is being edited");
+    assert!(d.has("project.rename"), "the name field is shown");
+    assert!(d.app().session.state.source_item.is_none(), "and the item did not open");
+    d.key("Escape");
+    d.frames(2);
+    assert!(d.app().ui.project_panel.rename.is_none());
+}
+
+/// Fork: Copy and Paste in the Project panel copy the selected items, with their names, into the
+/// bin they are in, as one undo step.
+#[test]
+fn copy_and_paste_in_the_project_panel_copy_items() {
+    let mut d = project_driver();
+    let (bin, items) = d.footage();
+    let name = d.app().session.project.item(ItemId(items[0])).unwrap().name.clone();
+    d.exec("project.select", json!({"items": [items[0]]}));
+    d.ok("ui.set", json!({"focused": "Project"}));
+    let n = d.app().session.project.items.len();
+    d.ok("ui.menu.invoke", json!({"id": "edit.copy"}));
+    assert_eq!(d.app().ui.project_panel.clipboard, vec![items[0]]);
+    d.ok("ui.menu.invoke", json!({"id": "edit.paste"}));
+    d.frames(2);
+    let p = &d.app().session.project;
+    assert_eq!(p.items.len(), n + 1, "one copy");
+    let copy = p.items.values().find(|i| !items.contains(&i.id.0) && i.name == name).map(|i| i.id).expect("a copy with the same name");
+    assert_eq!(p.root.parent_of(copy).map(|b| b.0), Some(bin), "in the Footage bin");
+    d.exec("edit.undo", json!({}));
+    assert_eq!(d.app().session.project.items.len(), n);
+}
