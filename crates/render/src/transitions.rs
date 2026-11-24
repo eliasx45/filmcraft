@@ -71,6 +71,13 @@ pub fn apply_scaled(e: &EffectInstance, a: &Image, b: &Image, p: f32, scale: f32
         .unwrap_or_else(|| paint(t.w, t.h, |x, y| mix(t.sa(x, y), t.sb(x, y), p)))
 }
 
+/// Whether transition `e` mixes in linear light whatever space the sequence composites in: Film
+/// Dissolve is the linear-light dissolve by definition; every other transition mixes code values
+/// when Composite in Linear Color is off.
+pub fn linear_light(e: &EffectInstance) -> bool {
+    matches!(e.effect.as_str(), "film_dissolve" | "film_dissolve_legacy")
+}
+
 /// Audio crossfade gains (out, in) for progress p.
 pub fn audio_gains(kind: &str, p: f32) -> (f32, f32) {
     match kind {

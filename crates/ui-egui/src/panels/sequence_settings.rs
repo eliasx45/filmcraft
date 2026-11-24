@@ -13,8 +13,9 @@
 //! Premiere settings FilmCraft has no equivalent for yet are shown greyed out with their current
 //! value and a "not supported yet" hint, rather than editable and silently ignored: Editing Mode,
 //! Pixel Aspect Ratio (rendered, and set by New Sequence From Clip, but not editable here yet), Fields, Number of Channels, audio Display Format, the Video Previews format, codec and size,
-//! Maximum Bit Depth, and the VR Properties tab. Composite in Linear Color is shown on and greyed:
-//! FilmCraft always composites in linear light.
+//! Maximum Bit Depth, and the VR Properties tab. Composite in Linear Color is editable on a Rec. 709
+//! SDR sequence (off mixes code values, as Premiere with it off; New Sequence starts with it off)
+//! and shown on and greyed for HDR and wide-gamut working spaces, which composite in linear light.
 //!
 //! Automation ids (`sequenceSettings.` + …): `tab.general`, `tab.color`, `tab.vr`; General:
 //! `name`, `editingMode`, `timebase` (+ `timebase.option.<num>/<den>` while open), `width`, `height`,
@@ -35,7 +36,7 @@ use crate::i18n::t;
 use crate::state::SequenceSettingsDraft;
 
 const NOT_YET: &str = "Not supported in FilmCraft yet";
-const LINEAR: &str = "FilmCraft always composites in linear light";
+const LINEAR: &str = "HDR and wide-gamut working spaces always composite in linear light";
 
 /// The Timebase list (frames per second as num/den), Premiere's common rates.
 const TIMEBASES: [(i64, i64); 15] = [
@@ -89,6 +90,7 @@ pub fn open(app: &mut FilmcraftApp) {
         mix: mix_name(st.audio_master).into(),
         sample_rate: st.sample_rate,
         max_render_quality: st.max_render_quality,
+        linear_color: st.linear_compositing,
         working_space: st.color.working.id().into(),
         wide_gamut: st.color.wide_gamut,
         auto_tone_map: st.color.auto_tone_map,
@@ -117,6 +119,8 @@ pub fn open_new(app: &mut FilmcraftApp, bin: Option<Option<u64>>) {
         mix: mix_name(st.audio_master).into(),
         sample_rate: st.sample_rate,
         max_render_quality: st.max_render_quality,
+        // as `file.newSequence` makes them
+        linear_color: false,
         working_space: st.color.working.id().into(),
         wide_gamut: st.color.wide_gamut,
         auto_tone_map: st.color.auto_tone_map,
@@ -144,8 +148,16 @@ fn new_sequence_params(d: &SequenceSettingsDraft) -> (Map<String, Value>, Map<St
     }
     p.insert("video".into(), json!(d.video_tracks.min(256)));
     p.insert("audio".into(), json!(d.audio_tracks.min(256)));
+    p.insert("linearColor".into(), json!(d.linear_color));
     // what's left: only the settings `file.newSequence` has no parameter for
-    let after = SequenceSettings { frame_rate: rate(d), width: d.width, height: d.height, sample_rate: d.sample_rate, ..Default::default() };
+    let after = SequenceSettings {
+        frame_rate: rate(d),
+        width: d.width,
+        height: d.height,
+        sample_rate: d.sample_rate,
+        linear_compositing: d.linear_color,
+        ..Default::default()
+    };
     let mut rest = changes(d, &after, name);
     rest.retain(|k, _| matches!(k.as_str(), "dropFrame" | "videoDisplay" | "maxRenderQuality"));
     (p, rest)
@@ -249,6 +261,9 @@ fn changes(d: &SequenceSettingsDraft, cur: &SequenceSettings, cur_name: &str) ->
     }
     if d.max_render_quality != cur.max_render_quality {
         p.insert("maxRenderQuality".into(), json!(d.max_render_quality));
+    }
+    if d.linear_color != cur.linear_compositing {
+        p.insert("linearColor".into(), json!(d.linear_color));
     }
     if d.working_space != cur.color.working.id() {
         p.insert("workingSpace".into(), json!(d.working_space));
@@ -440,9 +455,15 @@ fn general(ui: &mut egui::Ui, d: &mut SequenceSettingsDraft, cur: &SequenceSetti
             let r = ui.checkbox(&mut d.max_render_quality, tl!("Maximum Render Quality"));
             elems.push(("sequenceSettings.maxRenderQuality".into(), r.rect, d.max_render_quality.to_string()));
         });
-        let mut linear = true;
-        let r = ui.add_enabled(false, egui::Checkbox::new(&mut linear, tl!("Composite in Linear Color"))).on_disabled_hover_text(t(LINEAR));
-        elems.push(("sequenceSettings.linearColor".into(), r.rect, "true".into()));
+        // HDR and wide-gamut working spaces composite in linear light whatever this says
+        let sdr = WorkingSpace::parse(&d.working_space).is_none_or(|w| !w.is_hdr()) && !d.wide_gamut;
+        let r = if sdr {
+            ui.checkbox(&mut d.linear_color, tl!("Composite in Linear Color"))
+        } else {
+            let mut linear = true;
+            ui.add_enabled(false, egui::Checkbox::new(&mut linear, tl!("Composite in Linear Color"))).on_disabled_hover_text(t(LINEAR))
+        };
+        elems.push(("sequenceSettings.linearColor".into(), r.rect, (d.linear_color || !sdr).to_string()));
     });
 }
 
@@ -624,7 +645,7 @@ mod tests {
         let (p, rest) = new_sequence_params(&d);
         assert_eq!(
             Value::Object(p),
-            json!({"name":"Shorts","width":1080,"height":1920,"fps":24_000.0/1001.0,"sampleRate":48_000,"mix":"Stereo","video":2,"audio":4})
+            json!({"name":"Shorts","width":1080,"height":1920,"fps":24_000.0/1001.0,"sampleRate":48_000,"mix":"Stereo","video":2,"audio":4,"linearColor":true})
         );
         assert!(rest.is_empty(), "everything else is the default: {rest:?}");
         // a sequence made while the Project panel shows a bin lands in it
@@ -644,6 +665,23 @@ mod tests {
         let (p, rest) = new_sequence_params(&d);
         assert!(p.get("name").is_none());
         assert_eq!(Value::Object(rest), json!({"dropFrame":true,"maxRenderQuality":true}));
+    }
+
+    /// Composite in Linear Color: New Sequence starts with it off and passes it to
+    /// `file.newSequence`; on an existing sequence only a change is sent.
+    #[test]
+    fn composite_in_linear_color_is_a_setting() {
+        let mut app = FilmcraftApp::new(filmcraft_engine::Session::default());
+        open_new(&mut app, None);
+        assert!(!app.ui.sequence_settings.linear_color, "New Sequence composites as Premiere with the setting off");
+        let (p, rest) = new_sequence_params(&app.ui.sequence_settings);
+        assert_eq!(p.get("linearColor"), Some(&json!(false)));
+        assert!(!rest.contains_key("linearColor"));
+        let cur = SequenceSettings::default();
+        let mut d = SequenceSettingsDraft { linear_color: cur.linear_compositing, ..Default::default() };
+        assert!(changes(&d, &cur, "").get("linearColor").is_none());
+        d.linear_color = false;
+        assert_eq!(changes(&d, &cur, "").get("linearColor"), Some(&json!(false)));
     }
 
     #[test]

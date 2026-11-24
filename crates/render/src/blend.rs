@@ -3,6 +3,12 @@
 //! Normal is computed in linear light. The other modes are defined on display-encoded values (as
 //! artists expect from every editing app), so their math runs on sRGB-encoded straight colour and
 //! the result is converted back to linear. Formulas follow the W3C Compositing and Blending spec.
+//!
+//! A sequence with Composite in Linear Color off ([`composite_in`] with `display`) mixes
+//! display-encoded values instead, as Premiere does with that setting off: Normal is the
+//! straight-alpha "over" on code values (50 % black over white is 128, not 188), and the other
+//! modes mix their result by opacity and alpha in the same space. Opaque pixels come out the same
+//! either way.
 
 use filmcraft_color::{linear_to_srgb, srgb_to_linear};
 use rayon::prelude::*;
@@ -244,11 +250,28 @@ pub fn composite(dst: &mut Image, src: &Image, opacity: f32, mode: Blend) {
     composite_at(dst, src, 0, 0, opacity, mode);
 }
 
+/// [`composite`] in the space a sequence composites in: linear light, or display-encoded values
+/// when `display` ([`filmcraft_project::SequenceSettings::display_compositing`]).
+pub fn composite_in(dst: &mut Image, src: &Image, opacity: f32, mode: Blend, display: bool) {
+    composite_at_in(dst, src, 0, 0, opacity, mode, display);
+}
+
 /// [`composite`] for a `src` that is only a rectangle of its layer, with its top-left corner at
 /// (`x0`, `y0`) of `dst`. The rest of the layer is transparent, which leaves `dst` as it is, so only
 /// the rectangle is visited; its pixels are mixed exactly as [`composite`] mixes them (the dissolve
 /// pattern follows the pixel's place in `dst`). The part of the rectangle outside `dst` is ignored.
 pub fn composite_at(dst: &mut Image, src: &Image, x0: usize, y0: usize, opacity: f32, mode: Blend) {
+    composite_at_in(dst, src, x0, y0, opacity, mode, false);
+}
+
+/// Display-encoded straight colour of premultiplied linear `c` at alpha `a` (> 0).
+#[inline]
+fn enc3(c: &[f32], a: f32) -> [f32; 3] {
+    [linear_to_srgb(c[0] / a), linear_to_srgb(c[1] / a), linear_to_srgb(c[2] / a)]
+}
+
+/// [`composite_at`] in linear light or, with `display`, on display-encoded values.
+pub fn composite_at_in(dst: &mut Image, src: &Image, x0: usize, y0: usize, opacity: f32, mode: Blend, display: bool) {
     let (cw, ch) = (src.w.min(dst.w.saturating_sub(x0)), src.h.min(dst.h.saturating_sub(y0)));
     if cw == 0 || ch == 0 || src.px.len() != src.w * src.h * 4 {
         return;
@@ -271,23 +294,102 @@ pub fn composite_at(dst: &mut Image, src: &Image, x0: usize, y0: usize, opacity:
                 sp = [sp[0] / sa, sp[1] / sa, sp[2] / sa, 1.0];
             }
             let da = d[i + 3];
-            if mode == Blend::Normal || mode == Blend::Dissolve || da <= 0.0 {
-                let k = 1.0 - sp[3];
+            let sa = sp[3];
+            // over transparency, or an opaque pixel drawn Normal: the same in either space
+            let plain = da <= 0.0 || ((mode == Blend::Normal || mode == Blend::Dissolve) && (!display || sa >= 1.0));
+            if plain {
+                let k = 1.0 - sa;
                 for c in 0..4 {
                     d[i + c] = sp[c] + d[i + c] * k;
                 }
                 continue;
             }
-            let sa = sp[3];
-            let cs = [linear_to_srgb(sp[0] / sa), linear_to_srgb(sp[1] / sa), linear_to_srgb(sp[2] / sa)];
-            let cb = [linear_to_srgb(d[i] / da), linear_to_srgb(d[i + 1] / da), linear_to_srgb(d[i + 2] / da)];
+            let oa = sa + da - sa * da;
+            let cs = enc3(&sp, sa);
+            let cb = enc3(&d[i..i + 3], da);
+            if display {
+                // premultiplied display-encoded values mixed as W3C composites them, back to linear
+                let bl = if mode == Blend::Normal || mode == Blend::Dissolve { cs } else { blend_rgb(mode, cb, cs) };
+                for c in 0..3 {
+                    let e = cs[c] * sa * (1.0 - da) + cb[c] * da * (1.0 - sa) + sa * da * bl[c].clamp(0.0, 1.0);
+                    d[i + c] = srgb_to_linear(e / oa) * oa;
+                }
+                d[i + 3] = oa;
+                continue;
+            }
             let bl = blend_rgb(mode, cb, cs);
             for c in 0..3 {
                 let mixed = srgb_to_linear(bl[c].clamp(0.0, 1.0));
                 d[i + c] = sp[c] * (1.0 - da) + d[i + c] * (1.0 - sa) + sa * da * mixed;
             }
-            d[i + 3] = sa + da - sa * da;
+            d[i + 3] = oa;
         }
+    });
+}
+
+/// Turn premultiplied linear pixels into premultiplied display-encoded ones (in place), so a
+/// transition mixes code values on a sequence that composites in display space; [`from_display`]
+/// turns them back.
+pub fn to_display(img: &mut Image) {
+    img.px.par_chunks_mut(4).for_each(|p| {
+        let a = p[3];
+        if a > 0.0 {
+            for v in &mut p[..3] {
+                *v = linear_to_srgb(*v / a) * a;
+            }
+        }
+    });
+}
+
+/// The inverse of [`to_display`].
+pub fn from_display(img: &mut Image) {
+    img.px.par_chunks_mut(4).for_each(|p| {
+        let a = p[3];
+        if a > 0.0 {
+            for v in &mut p[..3] {
+                *v = srgb_to_linear(*v / a) * a;
+            }
+        }
+    });
+}
+
+/// The top of a sequence that composites in display space: what is left partly transparent shows
+/// over black as Premiere's display-space composite does (code value × alpha). Monitors and exports
+/// flatten premultiplied linear values over black (the sRGB of the value), so each such pixel keeps
+/// its alpha and stores the linear value of that code. Opaque and empty pixels are left alone.
+pub fn display_over_black(img: &mut Image) {
+    img.px.par_chunks_mut(4).for_each(|p| {
+        let a = p[3];
+        if a > 0.0 && a < 1.0 {
+            for v in &mut p[..3] {
+                *v = srgb_to_linear(linear_to_srgb(*v / a) * a);
+            }
+        }
+    });
+}
+
+/// `img` weighed against `original` by coverage `cov` (out = original + (img − original) · cov) in
+/// display-encoded values: [`crate::mask::mix`] for a sequence that composites in display space
+/// (an adjustment layer's Opacity and masks). Coverage 0 or 1 leaves the pixel as the linear mix.
+pub fn mix_display(img: &mut Image, original: &Image, cov: &[f32]) {
+    img.px.par_chunks_mut(4).zip(original.px.par_chunks(4)).zip(cov.par_iter()).for_each(|((p, o), &c)| {
+        if c >= 1.0 {
+            return;
+        }
+        let a = o[3] + (p[3] - o[3]) * c;
+        if c <= 0.0 || a <= 0.0 || p.len() < 4 || o.len() < 4 {
+            for k in 0..p.len().min(o.len()) {
+                p[k] = o[k] + (p[k] - o[k]) * c;
+            }
+            return;
+        }
+        let (pa, oa) = (p[3], o[3]);
+        for k in 0..3 {
+            let pe = if pa > 0.0 { linear_to_srgb(p[k] / pa) * pa } else { 0.0 };
+            let oe = if oa > 0.0 { linear_to_srgb(o[k] / oa) * oa } else { 0.0 };
+            p[k] = srgb_to_linear((oe + (pe - oe) * c) / a) * a;
+        }
+        p[3] = a;
     });
 }
 

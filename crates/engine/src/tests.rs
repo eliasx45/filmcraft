@@ -1513,3 +1513,30 @@ fn negative_place_and_marker_times_are_refused() {
     s.execute("markers.add", json!({"frame": 0, "name": "start"})).unwrap();
     assert!(s.active_sequence().unwrap().markers.iter().any(|m| m.start == Tick::ZERO && m.name == "start"));
 }
+
+/// Composite in Linear Color: `file.newSequence` (and New Sequence From Clip) makes sequences with
+/// it off, as Premiere's are (they mix code values: 50 % black over white is 128); `linearColor`
+/// turns it on at creation or later through `sequence.settings`, one undo step; a non-boolean
+/// value is refused; the rendered program follows it.
+#[test]
+fn sequences_composite_in_display_space_unless_linear_color_is_on() {
+    let mut s = demo();
+    let media = s.active_sequence().unwrap().video_tracks[0].items[0].item;
+    s.execute("file.newSequence", json!({"name": "Premiere-like", "width": 64, "height": 36, "fps": 25, "video": 2, "audio": 1})).unwrap();
+    assert!(!s.active_sequence().unwrap().settings.linear_compositing);
+    assert!(s.active_sequence().unwrap().settings.display_compositing());
+    s.execute("file.newSequence", json!({"name": "Linear", "linearColor": true})).unwrap();
+    assert!(s.active_sequence().unwrap().settings.linear_compositing);
+    let history = s.history.undo.len();
+    s.execute("sequence.settings", json!({"linearColor": false})).unwrap();
+    assert!(!s.active_sequence().unwrap().settings.linear_compositing);
+    assert_eq!(s.history.undo.len(), history + 1);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(s.active_sequence().unwrap().settings.linear_compositing);
+    // a value that is not a boolean changes nothing
+    let _ = s.execute("sequence.settings", json!({"linearColor": "maybe"}));
+    assert!(s.active_sequence().unwrap().settings.linear_compositing);
+    // a sequence from a clip is new too
+    s.execute("file.newSequenceFromClip", json!({"items": [media.0]})).unwrap();
+    assert!(!s.active_sequence().unwrap().settings.linear_compositing);
+}
