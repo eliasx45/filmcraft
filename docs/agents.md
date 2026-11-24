@@ -48,6 +48,13 @@ edit reports the value written at the requested time, rather than the static fal
 For example, setting opacity `blend` to `"Screen"` returns
 `{"keyframes": 0, "param": "blend", "value": 8}`.
 
+`effect` is the effect's index on the clip, its id (`transform`) or the name Effect Controls shows
+(`Transform`); `param` is a parameter id (`scale_height`) or its shown name (`Scale Height`), in any
+case. The reply's `param` is always the id. When nothing matches, the error lists the clip's effects
+(`0 motion (Motion), 1 opacity (Opacity), 3 transform (Transform)`) or the effect's parameters, so
+the next call can be right. The keyframe commands, `effects.toggleAnimation` and
+`effects.resetParam` take the same names.
+
 `effects.addKeyframe` toggles: it returns `{"added": true, "mediaTime": t}` when it added a keyframe and
 `{"added": false, "mediaTime": t}` when it removed the one already there; `mediaTime` is where the keyframe
 is, to find it again. An explicit `time` keeps its place, outside the clip too, as in `effects.setParam`;

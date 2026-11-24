@@ -3880,17 +3880,17 @@ fn build() -> Vec<CommandSpec> {
                 if bool_p(p, "begin").unwrap_or(false) {
                     s.history.merge_key = None;
                 }
-                let (keyframes, value) = s.edit_sequence_as("Change Effect Parameter", merge.as_deref(), |q, _, _| {
+                let (keyframes, value, pid) = s.edit_sequence_as("Change Effect Parameter", merge.as_deref(), |q, _, _| {
                     let (_, it) = q.find_item_mut(c).ok_or(filmcraft_edit::EditError::NoItem(c))?;
                     let mt = it.effect_time_at(at.unwrap_or_else(|| ph.clamp(it.start, (it.end() - Tick(1)).max(it.start))));
-                    let e = match &eff {
-                        Value::Number(n) => it.effects.get_mut(n.as_u64().unwrap_or(0) as usize),
-                        Value::String(sid) => it.effects.iter_mut().find(|e| &e.effect == sid),
-                        _ => None,
-                    }
-                    .ok_or_else(|| bad("effects.setParam", "no such effect on clip"))?;
+                    // an index, an id or the name Effect Controls shows; a miss lists the clip's effects
+                    let idx = crate::effect_refs::effect_index(it, &eff).map_err(|m| bad("effects.setParam", m))?;
+                    let e = it.effects.get_mut(idx).ok_or_else(|| bad("effects.setParam", "no such effect on clip"))?;
+                    let on_mask = !pq.get("mask").is_none_or(Value::is_null);
+                    // an id or the shown name (`Scale Height`); a miss lists the effect's parameters
+                    let pid = if on_mask { pid.clone() } else { crate::effect_refs::param_id(e, &pid).map_err(|m| bad("effects.setParam", m))? };
                     // the parameter's definition (a mask's own parameters have none)
-                    let def = if pq.get("mask").is_none_or(Value::is_null) { e.def().and_then(|d| d.param(&pid)) } else { None };
+                    let def = if on_mask { None } else { e.def().and_then(|d| d.param(&pid)) };
                     // a choice takes its option name as well as its index, as transition parameters do
                     let val = match (def.map(|d| &d.kind), &val) {
                         (Some(filmcraft_project::ParamKind::Choice(opts)), Value::String(name)) => {
@@ -3905,7 +3905,7 @@ fn build() -> Vec<CommandSpec> {
                     if keyframe && def.is_some_and(|d| !d.animatable) {
                         return Err(bad("effects.setParam", format!("`{pid}` cannot be animated")));
                     }
-                    if eff == json!("opacity") || eff == json!("motion") {
+                    if eff.is_string() && (e.effect == "opacity" || e.effect == "motion") {
                         e.enabled = true;
                     }
                     // instances saved before a parameter existed get it from the definition
@@ -3950,7 +3950,7 @@ fn build() -> Vec<CommandSpec> {
                             }
                         }
                     }
-                    Ok((keyframes, accepted_value))
+                    Ok((keyframes, accepted_value, pid))
                 })?;
                 // 0 keyframes: the value is static (`time` was not used)
                 Ok(json!({"keyframes": keyframes, "param": pid, "value": value}))
@@ -3964,12 +3964,13 @@ fn build() -> Vec<CommandSpec> {
             s.edit_sequence("Toggle Animation", |q, _, _| {
                 let (_, it) = q.find_item_mut(c).ok_or(filmcraft_edit::EditError::NoItem(c))?;
                 let mt = it.effect_time_at(ph.clamp(it.start, (it.end() - Tick(1)).max(it.start)));
-                let e = match &eff {
-                    Value::Number(n) => it.effects.get_mut(n.as_u64().unwrap_or(0) as usize),
-                    Value::String(sid) => it.effects.iter_mut().find(|e| &e.effect == sid),
-                    _ => None,
-                }
-                .ok_or_else(|| bad("effects.toggleAnimation", "no such effect"))?;
+                let idx = crate::effect_refs::effect_index(it, &eff).map_err(|m| bad("effects.toggleAnimation", m))?;
+                let e = it.effects.get_mut(idx).ok_or_else(|| bad("effects.toggleAnimation", "no such effect"))?;
+                let pid = if p.get("mask").is_none_or(Value::is_null) {
+                    crate::effect_refs::param_id(e, &pid).map_err(|m| bad("effects.toggleAnimation", m))?
+                } else {
+                    pid.clone()
+                };
                 // a parameter an older instance lacks (added to the effect later) starts from its
                 // default, as the UI shows it, without touching an existing one
                 if p.get("mask").is_none_or(Value::is_null)
@@ -4021,12 +4022,9 @@ fn build() -> Vec<CommandSpec> {
             s.edit_sequence("Reset Parameter", |q, _, _| {
                 let (_, it) = q.find_item_mut(c).ok_or(filmcraft_edit::EditError::NoItem(c))?;
                 let mt = it.effect_time_at(ph.clamp(it.start, (it.end() - Tick(1)).max(it.start)));
-                let e = match &eff {
-                    Value::Number(n) => it.effects.get_mut(n.as_u64().unwrap_or(0) as usize),
-                    Value::String(sid) => it.effects.iter_mut().find(|e| &e.effect == sid),
-                    _ => None,
-                }
-                .ok_or_else(|| bad("effects.resetParam", "no such effect on clip"))?;
+                let idx = crate::effect_refs::effect_index(it, &eff).map_err(|m| bad("effects.resetParam", m))?;
+                let e = it.effects.get_mut(idx).ok_or_else(|| bad("effects.resetParam", "no such effect on clip"))?;
+                let pid = crate::effect_refs::param_id(e, &pid).map_err(|m| bad("effects.resetParam", m))?;
                 if !reset_params(e, Some(&pid), frame, source, mt) {
                     return Err(bad("effects.resetParam", format!("no param `{pid}`")));
                 }
@@ -4375,13 +4373,10 @@ fn keyframe_op(s: &mut Session, p: &Value, op: &str) -> Result<Value> {
         let mut reply = Value::Null;
         let (_, it) = q.find_item_mut(c).ok_or(filmcraft_edit::EditError::NoItem(c))?;
         let mt_now = it.effect_time_at(at.unwrap_or_else(|| playhead.clamp(it.start, (it.end() - Tick(1)).max(it.start))));
-        let e = match &eff {
-            Value::Number(n) => it.effects.get_mut(n.as_u64().unwrap_or(0) as usize),
-            Value::String(sid) => it.effects.iter_mut().find(|e| &e.effect == sid),
-            _ => None,
-        }
-        .ok_or_else(|| bad("keyframe", "no such effect"))?;
-        let prm = crate::masks::target_param(e, p, &pid).ok_or_else(|| bad("keyframe", "no such param"))?;
+        let idx = crate::effect_refs::effect_index(it, &eff).map_err(|m| bad("keyframe", m))?;
+        let e = it.effects.get_mut(idx).ok_or_else(|| bad("keyframe", "no such effect"))?;
+        let pid = if p.get("mask").is_none_or(Value::is_null) { crate::effect_refs::param_id(e, &pid).map_err(|m| bad("keyframe", m))? } else { pid.clone() };
+        let prm = crate::masks::target_param(e, p, &pid).ok_or_else(|| bad("keyframe", format!("no param `{pid}`")))?;
         match op {
             "add" => {
                 // toggle: remove if a keyframe sits at the playhead, else add
