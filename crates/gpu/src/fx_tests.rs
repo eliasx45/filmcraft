@@ -929,3 +929,44 @@ fn effect_source_integer_decimation_preserves_cpu_box_oracle() {
         }
     }
 }
+
+/// Transform with its own shutter angle (180°) on the GPU: the seven-sample motion blur of a
+/// moving, growing, fading Transform matches its CPU reference (the Transform render,
+/// `vfx::distort::transform_fx`) exactly, alone and after another effect; nothing flips.
+#[test]
+fn gpu_transform_shutter_blur_matches_cpu_exactly() {
+    use filmcraft_project::Keyframe;
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    if c.fx.is_none() {
+        eprintln!("no effect stage; skipping");
+        return;
+    }
+    let (w, h) = (67u32, 41u32);
+    let px = picture(w, h);
+    let frame = VideoFrame::rgba_f32(w, h, px.clone());
+    let key = |sec: f64, v: ParamValue| Keyframe::new(Tick::from_seconds_f64(sec), v);
+    let mut e = effect("transform", &[("shutter_override", ParamValue::Bool(true)), ("shutter_angle", fl(180.0))]);
+    e.params.get_mut("position").unwrap().keyframes = vec![key(0.0, pt(12.0, 20.0)), key(1.0, pt(60.0, 24.0))];
+    e.params.get_mut("scale_height").unwrap().keyframes = vec![key(0.0, fl(100.0)), key(1.0, fl(140.0))];
+    e.params.get_mut("rotation").unwrap().keyframes = vec![key(0.0, fl(0.0)), key(1.0, fl(30.0))];
+    e.params.get_mut("opacity").unwrap().keyframes = vec![key(0.0, fl(100.0)), key(1.0, fl(50.0))];
+    let at = cx(Tick::from_seconds_f64(0.4), 1.0);
+    let blur = FxOp::eval(&e, &at, w as usize, h as usize).expect("a GPU op");
+    assert!(matches!(&blur, FxOp::ResampleBlur(s) if s.len() == 7), "{blur:?}");
+    assert!(blur.gpu_ok());
+    let tint = FxOp::eval(&effect("tint", &[("amount", fl(60.0))]), &at, w as usize, h as usize).expect("tint");
+    for ops in [vec![blur.clone()], vec![tint, blur.clone()]] {
+        let mut cpu = filmcraft_render::Image { w: w as usize, h: h as usize, px: px.clone() };
+        for op in &ops {
+            op.apply(&mut cpu);
+        }
+        let fx = LayerFx { size: (w, h), decimation: 1, turns: 0, ops: ops.clone() };
+        let (_, _, gpu) = c.effect_image(&frame, &fx).expect("effect image");
+        let (worst, flips) = compare(&cpu.px, &gpu);
+        assert!(worst <= EXACT && flips == 0.0, "{} ops: max rel diff {worst:.2e}, flips {flips}", ops.len());
+    }
+}

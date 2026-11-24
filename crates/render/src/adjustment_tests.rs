@@ -483,11 +483,14 @@ fn an_adjustment_layer_the_gpu_cant_run_plans_the_frame_on_the_cpu() {
             }),
         ),
         (
-            "a Transform with a shutter angle (motion blur)",
+            // (a shutter blur that keeps the picture at least half size runs on the GPU:
+            // `display_compositing_tests::transform_motion_blur_plans_for_the_gpu`)
+            "a Transform with a shutter angle whose samples shrink the frame (the mip path)",
             Box::new(|s, a| {
                 fx(s, a, "transform");
                 set(s, a, "transform", "shutter_override", ParamValue::Bool(true));
                 set(s, a, "transform", "shutter_angle", ParamValue::Float(180.0));
+                set(s, a, "transform", "scale_height", ParamValue::Float(40.0));
             }),
         ),
         ("opacity 50 %", Box::new(|s, a| set(s, a, "opacity", "opacity", ParamValue::Float(50.0)))),

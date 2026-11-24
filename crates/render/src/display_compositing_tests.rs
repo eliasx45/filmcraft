@@ -283,3 +283,43 @@ fn adjustment_layers_plan_for_the_gpu_in_display_space() {
         assert!(worst < 2e-3, "opacity {op}: plan vs render {worst}");
     }
 }
+
+/// Transform with a 180° shutter (his zoom punches with motion blur) plans for the GPU, on a clip
+/// and on an adjustment layer, in either compositing space, and the plan executes like the render.
+#[test]
+fn transform_motion_blur_plans_for_the_gpu() {
+    use filmcraft_project::Keyframe;
+    for linear in [false, true] {
+        for on_adjustment in [false, true] {
+            let (mut p, seq, mut map) = project(linear);
+            let cam = matte(&mut p, &mut map, [0.3, 0.5, 0.7, 1.0]);
+            let c = place(&mut p, seq, 0, cam, 0, 48);
+            let target = if on_adjustment {
+                let adj = p.add_item(
+                    "Adjustment Layer",
+                    Label::Iris,
+                    ItemKind::AdjustmentLayer { width: 64, height: 36, rate: R, duration: Tick(10 * TICKS_PER_SECOND) },
+                    None,
+                );
+                place(&mut p, seq, 1, adj, 0, 48)
+            } else {
+                c
+            };
+            {
+                let (_, it) = p.sequence_mut(seq).unwrap().find_item_mut(target).unwrap();
+                let mut tf = filmcraft_project::find_effect("transform").unwrap().instance();
+                tf.params.get_mut("shutter_override").unwrap().value = ParamValue::Bool(true);
+                tf.params.get_mut("shutter_angle").unwrap().value = ParamValue::Float(180.0);
+                tf.params.get_mut("scale_height").unwrap().keyframes =
+                    vec![Keyframe::new(Tick::ZERO, ParamValue::Float(100.0)), Keyframe::new(R.tick_of(48), ParamValue::Float(160.0))];
+                it.effects.insert(0, tf);
+            }
+            let plan = plan::plan_frame(&p, seq, R.tick_of(20), RenderOptions::default(), plan::DeviceCaps::ALL, &map);
+            assert!(!matches!(plan, plan::FramePlan::Image(_)), "linear={linear} adjustment={on_adjustment}: planned for the GPU");
+            let cpu = render_sequence(&p, seq, R.tick_of(20), RenderOptions::default(), &map);
+            let planned = plan::execute_cpu(&plan);
+            let worst = cpu.px.iter().zip(&planned.px).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+            assert!(worst < 2e-3, "linear={linear} adjustment={on_adjustment}: plan vs render {worst}");
+        }
+    }
+}

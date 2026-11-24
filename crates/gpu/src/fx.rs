@@ -57,6 +57,7 @@ const OP_BOKEH_BOOST: u32 = 33;
 const OP_BOKEH: u32 = 34;
 const OP_BOKEH_UP: u32 = 35;
 const OP_THREE_WAY: u32 = 36;
+const OP_RESAMPLE_ACC: u32 = 37;
 
 type Target = (wgpu::Texture, wgpu::TextureView);
 
@@ -102,6 +103,11 @@ struct Step {
     combine: bool,
     /// A blur pass of Unsharp Mask (the original stays untouched until the combine).
     unsharp_blur: bool,
+    /// A sample of a motion blur ([`FxOp::ResampleBlur`]): reads the original (kept, as the aux
+    /// texture) and adds its weighted resample to the running sum (`src`).
+    accumulate: bool,
+    /// The last sample: the original is no longer kept after it.
+    release: bool,
     /// Bokeh Blur's gather: its kernel (`filmcraft_render::vfx::bokeh_kernel`), read as the aux
     /// texture.
     kernel: Vec<(i32, i32, f32)>,
@@ -112,7 +118,7 @@ fn step(code: u32, i1: [u32; 4], p: &[f32]) -> Step {
     for (d, s) in q.iter_mut().zip(p) {
         *d = *s;
     }
-    Step { run: false, code, i1, p: q, combine: false, unsharp_blur: false, kernel: Vec::new() }
+    Step { run: false, code, i1, p: q, combine: false, unsharp_blur: false, accumulate: false, release: false, kernel: Vec::new() }
 }
 
 /// Texels a row of a kernel texture holds.
@@ -235,6 +241,23 @@ fn steps(op: &FxOp, w: u32, h: u32) -> Vec<Step> {
             match &r.inv {
                 Some(m) => out.push(step(OP_RESAMPLE, r.rect, &[m.a as f32, m.b as f32, m.c as f32, m.d as f32, m.e as f32, m.f as f32, op, 1.0])),
                 None => out.push(step(OP_RESAMPLE, [0; 4], &[0.0; 8])),
+            }
+        }
+        FxOp::ResampleBlur(samples) => {
+            // one pass per sample, each resampling the original and adding 1/n of it to the sum
+            let n = samples.len().max(1);
+            for (i, r) in samples.iter().enumerate() {
+                let op = if (r.opacity - 1.0).abs() < 1e-6 { 1.0 } else { r.opacity };
+                let first = if i == 0 { 1.0 } else { 0.0 };
+                let mut s = match &r.inv {
+                    Some(m) => {
+                        step(OP_RESAMPLE_ACC, r.rect, &[m.a as f32, m.b as f32, m.c as f32, m.d as f32, m.e as f32, m.f as f32, op, 1.0, 1.0 / n as f32, first])
+                    }
+                    None => step(OP_RESAMPLE_ACC, [0; 4], &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0 / n as f32, first]),
+                };
+                s.accumulate = true;
+                s.release = i + 1 == n;
+                out.push(s);
             }
         }
         FxOp::HFlip => out.push(step(OP_HFLIP, [0; 4], &[])),
@@ -481,7 +504,7 @@ impl FxStage {
             return None;
         }
         let all: Vec<Step> = fx.ops.iter().flat_map(|op| steps(op, w, h)).collect();
-        let n = if all.iter().any(|s| s.combine) { 3 } else { 2 };
+        let n = if all.iter().any(|s| s.combine || s.accumulate) { 3 } else { 2 };
         let targets = self.targets(device, (w, h), n);
         let views: Vec<wgpu::TextureView> = targets.iter().map(|t| t.1.clone()).collect();
         let mut dispatches = Vec::with_capacity(all.len());
@@ -490,13 +513,13 @@ impl FxStage {
         let mut orig: Option<usize> = None;
         for s in &all {
             // (an Unsharp without blur passes, radius 0, combines the original with itself)
-            if (s.unsharp_blur || s.combine) && orig.is_none() {
+            if (s.unsharp_blur || s.combine || s.accumulate) && orig.is_none() {
                 orig = Some(cur);
             }
-            let keep = if s.unsharp_blur || s.combine { orig } else { None };
+            let keep = if s.unsharp_blur || s.combine || s.accumulate { orig } else { None };
             let dst = (0..n).find(|k| *k != cur && Some(*k) != keep)?;
             let kernel = (!s.kernel.is_empty()).then(|| kernel_texture(device, queue, &s.kernel));
-            let aux = match (s.combine, orig, &kernel) {
+            let aux = match (s.combine || s.accumulate, orig, &kernel) {
                 (true, Some(o), _) => views.get(o)?,
                 (_, _, Some(k)) => k,
                 _ => dummy,
@@ -533,7 +556,7 @@ impl FxStage {
             };
             dispatches.push(Dispatch { run: s.run, bg, groups });
             cur = dst;
-            if s.combine {
+            if s.combine || s.release {
                 orig = None;
             }
         }
