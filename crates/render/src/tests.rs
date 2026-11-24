@@ -340,6 +340,20 @@ fn audio_fx_limiter_holds_ceiling() {
     assert!(peak <= ceiling * 1.01 && peak > ceiling * 0.7, "peak {peak} vs ceiling {ceiling}");
 }
 
+#[test]
+fn hard_limiter_input_boost_uses_its_whole_range() {
+    // Effect Controls offers Input Boost from −30 to +30 dB; the DSP used to clamp it to 0…24 dB,
+    // so a cut did nothing and a boost above 24 dB stopped at 24. The tone is −20 dBFS (0.1).
+    let peak = |fx: &[(&str, &[(&str, f64)])]| {
+        let (p, seq, map) = tone_with(fx);
+        mix(&p, seq, &map, 24_000, 24_000).iter().fold(0f32, |m, s| m.max(s.abs()))
+    };
+    let cut = peak(&[("hard_limiter", &[("max", -0.1), ("boost", -10.0)])]);
+    assert!((20.0 * cut.log10() + 30.0).abs() < 0.1, "−10 dB boost: {} dBFS, expected −30", 20.0 * cut.log10());
+    let big = peak(&[("amplify", &[("gain", -10.0)]), ("hard_limiter", &[("max", -0.1), ("boost", 27.0)])]);
+    assert!((20.0 * big.log10() + 3.0).abs() < 0.1, "+27 dB boost: {} dBFS, expected −3", 20.0 * big.log10());
+}
+
 /// The per-sample gain (dB) a Volume keyframe set puts on the tone: the keyed mix over the
 /// unkeyed one, on the samples where the tone is far from a zero crossing.
 fn volume_gain_db(keys: &[(i64, f64, filmcraft_project::Interpolation)], start: i64, n: usize) -> Vec<Option<f64>> {
