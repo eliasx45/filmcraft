@@ -116,6 +116,45 @@ fn clip_commands_take_explicit_clips_without_a_selection() {
 }
 
 #[test]
+fn clip_enable_with_a_state_sets_it_instead_of_flipping() {
+    let mut s = demo();
+    let (a, b) = (v1(&s)[0].id, v1(&s)[1].id);
+    // a script that disables clips can run twice: the second run changes nothing
+    for round in 0..2 {
+        let r = s.execute("clip.enable", json!({"clips": [a.0, b.0], "enabled": false})).unwrap();
+        assert!(!clip(&s, a).unwrap().enabled && !clip(&s, b).unwrap().enabled, "round {round}");
+        let changed = r["clips"].as_array().unwrap().len();
+        assert_eq!(changed, if round == 0 { 2 } else { 0 }, "round {round}: {r}");
+    }
+    // a mixed pair ends in the one state asked for, where a flip would swap them
+    s.execute("clip.enable", json!({"clips": [a.0], "enabled": true})).unwrap();
+    s.execute("clip.enable", json!({"clips": [a.0, b.0], "enabled": true})).unwrap();
+    assert!(clip(&s, a).unwrap().enabled && clip(&s, b).unwrap().enabled);
+    // without `enabled` each clip still flips (#484)
+    s.execute("clip.enable", json!({"clips": [a.0]})).unwrap();
+    s.execute("clip.enable", json!({"clips": [a.0, b.0]})).unwrap();
+    assert!(clip(&s, a).unwrap().enabled && !clip(&s, b).unwrap().enabled);
+    let e = s.execute("clip.enable", json!({"clips": [a.0], "enabled": "no"})).unwrap_err().to_string();
+    assert!(e.contains("enabled"), "{e}");
+}
+
+#[test]
+fn clip_enable_can_switch_off_a_camera_sound_and_keep_its_picture() {
+    let mut s = demo();
+    s.execute("sequence.linkedSelection", json!({"on": true})).unwrap();
+    let pic = v1(&s).into_iter().find(|i| i.link.is_some()).expect("a linked picture");
+    let sound = s.active_sequence().unwrap().audio_tracks.iter().flat_map(|t| t.items.iter()).find(|i| i.link == pic.link).unwrap().id;
+    // naming the sound with Linked Selection on takes the picture along, as before
+    s.execute("clip.enable", json!({"clips": [sound.0], "enabled": false})).unwrap();
+    assert!(!clip(&s, pic.id).unwrap().enabled);
+    s.execute("clip.enable", json!({"clips": [sound.0, pic.id.0], "enabled": true})).unwrap();
+    // `linked: false`: only the sound
+    let r = s.execute("clip.enable", json!({"clips": [sound.0], "enabled": false, "linked": false})).unwrap();
+    assert!(!clip(&s, sound).unwrap().enabled && clip(&s, pic.id).unwrap().enabled, "{r}");
+    assert_eq!(r["clips"], json!([{"clip": sound.0, "enabled": false}]));
+}
+
+#[test]
 fn naming_nothing_usable_does_not_enable_a_command() {
     let mut s = demo();
     let before = s.project.clone();

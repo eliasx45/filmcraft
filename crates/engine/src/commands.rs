@@ -2539,23 +2539,51 @@ fn build() -> Vec<CommandSpec> {
             }
         ),
         // Each clip flips on its own, as in Premiere (#484): with one enabled and one disabled clip
-        // selected, Enable swaps them rather than first making both the same.
-        cmd!("clip.enable", "Enable", ["Clip"], Some("Shift+E"), r#"{"clips":[id]?}"#, has_selection, |s, p| {
-            // An Alt selection is already exact (#3031); explicit targets keep the linked behavior.
-            let mut sel = if p.get("clips").is_some() || p.get("clip").is_some() { with_links(s, &clips_p(s, p)) } else { s.state.selection.clone() };
-            // a clip named twice must still flip once
-            sel.sort();
-            sel.dedup();
-            s.edit_sequence("Enable", |q, _, _| {
-                for c in &sel {
-                    if let Some((_, i)) = q.find_item_mut(*c) {
-                        i.enabled = !i.enabled;
+        // selected, Enable swaps them rather than first making both the same. `enabled` sets the
+        // state instead of flipping it, so a script that disables clips can run twice, and
+        // `linked: false` leaves named clips' linked partners alone (switching off a camera's
+        // sound while its picture plays); the reply lists the clips that changed.
+        cmd!(
+            "clip.enable",
+            "Enable",
+            ["Clip"],
+            Some("Shift+E"),
+            r#"{"clips":[id]?,"enabled":bool? (set this state; left out: each clip flips),"linked":bool? (false: not the named clips' linked partners)}"#,
+            has_selection,
+            |s, p| {
+                let set = match p.get("enabled") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Bool(b)) => Some(*b),
+                    Some(_) => return Err(bad("clip.enable", "`enabled` must be true or false")),
+                };
+                // An Alt selection is already exact (#3031); explicit targets keep the linked behavior
+                // unless the call says `linked: false`.
+                let named = p.get("clips").is_some() || p.get("clip").is_some();
+                let mut sel = match (named, bool_p(p, "linked")) {
+                    (true, Some(false)) => clips_p(s, p),
+                    (true, _) => with_links(s, &clips_p(s, p)),
+                    (false, _) => s.state.selection.clone(),
+                };
+                // a clip named twice must still flip once
+                sel.sort();
+                sel.dedup();
+                let label = if set == Some(false) { "Disable" } else { "Enable" };
+                let changed = s.edit_sequence(label, |q, _, _| {
+                    let mut changed = Vec::new();
+                    for c in &sel {
+                        if let Some((_, i)) = q.find_item_mut(*c) {
+                            let now = set.unwrap_or(!i.enabled);
+                            if i.enabled != now {
+                                i.enabled = now;
+                                changed.push(json!({"clip": c.0, "enabled": now}));
+                            }
+                        }
                     }
-                }
-                Ok(())
-            })?;
-            Ok(Value::Null)
-        }),
+                    Ok(changed)
+                })?;
+                Ok(json!({"clips": changed}))
+            }
+        ),
         cmd!("clip.link", "Link", ["Clip"], Some("Cmd+L"), r#"{"clips":[id]?}"#, has_selection, |s, p| {
             let sel = clips_p(s, p);
             // Unlink when any selected clip is linked, as the Timeline's context menu says (#1103)

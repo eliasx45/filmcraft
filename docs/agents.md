@@ -227,6 +227,10 @@ Notes:
   that ends partway through a frame counts that frame.
 - `engine.execute` also runs UI-only commands (`tool.razor`, `playback.toggle`,
   `window.workspace.color`, `window.panel.<name>`).
+- `clip.enable` flips each clip it acts on. With `enabled: true|false` it sets that state instead
+  (a script that disables clips can run twice), and with `linked: false` it leaves the named
+  clips' linked partners alone (switch a camera's sound off and keep its picture). The reply lists
+  the clips that changed, `{"clips": [{"clip", "enabled"}]}`.
 - A command that works on the selection is disabled ("no clips selected", "select a clip in the
   Project panel") until something is selected, unless the call names its targets under a key the
   command documents (`clips` / `clip` for timeline clips, `items` / `item` for project items):
