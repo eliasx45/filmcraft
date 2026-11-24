@@ -466,3 +466,55 @@ fn import_collision_picks_suffixed_filename() {
     let _ = std::fs::remove_dir_all(&src_named);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A Premiere Circle preset as his face-cam bubble stores it (Edge None, Contextual Slider 10,
+/// Feather group, unnamed Invert, white, Opacity 100, Blending Mode 2): Edge, Invert, Color,
+/// Opacity and Stencil Alpha land on their own parameters. Edge (id 3) used to be read as Color.
+#[test]
+fn premiere_circle_preset_keeps_stencil_alpha_and_edge() {
+    let params = [
+        (3, "Edge", "1"),
+        (4, "Contextual Slider", "24."),
+        (5, "Feather", "false"),
+        (6, "Feather Outer Edge", "12."),
+        (7, "Feather Inner Edge", "3."),
+        (8, "Feather Inner Edge", "false"),
+        (9, "", "true"),
+        (10, "Color", "18374966859414961920"),
+        (11, "Opacity", "80."),
+        (12, "Blending Mode", "2"),
+    ];
+    let refs: String = params.iter().enumerate().map(|(i, _)| format!(r#"<Param Index="{i}" ObjectRef="{}"/>"#, 10 + i)).collect();
+    let objs: String = params
+        .iter()
+        .enumerate()
+        .map(|(i, (id, name, v))| {
+            format!(r#"<VideoComponentParam ObjectID="{}"><ParameterID>{id}</ParameterID><Name>{name}</Name><CurrentValue>{v}</CurrentValue></VideoComponentParam>"#, 10 + i)
+        })
+        .collect();
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<PremiereData Version="3">
+	<Tree ObjectID="1"><RootBin ObjectRef="2"/></Tree>
+	<BinTreeItem ObjectID="2"><Items Version="1"><Item Index="0" ObjectRef="3"/></Items><TreeItemBase Version="4"><Name>Root</Name></TreeItemBase></BinTreeItem>
+	<TreeItem ObjectID="3"><TreeItemBase Version="4"><Name>Face Bubble</Name><Data ObjectRef="4"/></TreeItemBase></TreeItem>
+	<FilterPresetItem ObjectID="4"><FilterPresets Version="1"><FilterPreset ObjectRef="5"/></FilterPresets></FilterPresetItem>
+	<FilterPreset ObjectID="5"><FilterMatchName>AE.ADBE Circle</FilterMatchName><Component ObjectRef="6"/></FilterPreset>
+	<VideoFilterComponent ObjectID="6"><Component Version="6"><Params Version="1">{refs}</Params></Component></VideoFilterComponent>
+	{objs}
+</PremiereData>"#
+    );
+    let parsed = crate::presets::parse_file_detailed(xml.as_bytes()).expect("parse circle prfpset");
+    let e = &parsed.presets[0].effects[0];
+    assert_eq!(e.effect, "circle");
+    let v = |k: &str| e.params.get(k).map(|p| p.value.clone());
+    assert_eq!(v("edge"), Some(ParamValue::Choice(1)));
+    assert_eq!(v("thickness"), Some(ParamValue::Float(24.0)));
+    assert_eq!(v("feather_outer"), Some(ParamValue::Float(12.0)));
+    assert_eq!(v("feather_inner"), Some(ParamValue::Float(3.0)));
+    assert_eq!(v("invert"), Some(ParamValue::Bool(true)));
+    assert_eq!(v("opacity"), Some(ParamValue::Float(80.0)));
+    assert_eq!(v("blend"), Some(ParamValue::Choice(filmcraft_project::effect::CIRCLE_BLEND_STENCIL_ALPHA)));
+    let c = v("color").and_then(|c| c.as_color()).expect("colour");
+    assert!(c[..3].iter().all(|x| (x - 1.0).abs() < 1e-3), "white, got {c:?}");
+}
