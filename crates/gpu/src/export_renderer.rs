@@ -156,7 +156,7 @@ impl ExportRenderer {
         match &plan {
             // Already the CPU image: return it unchanged instead of rendering it twice.
             FramePlan::Image(img) => Some(img.clone()),
-            FramePlan::Layers { .. } | FramePlan::Composite { .. } => {
+            FramePlan::Layers { .. } | FramePlan::Composite { .. } | FramePlan::Display(_) => {
                 if device_failed() {
                     return None;
                 }
@@ -188,7 +188,7 @@ impl ExportRenderer {
         match &plan {
             // Already the CPU image: encode it here.
             FramePlan::Image(img) => Some((img.w, img.h, img.over_black_rgba8())),
-            FramePlan::Layers { .. } | FramePlan::Composite { .. } => {
+            FramePlan::Layers { .. } | FramePlan::Composite { .. } | FramePlan::Display(_) => {
                 if device_failed() {
                     return None;
                 }

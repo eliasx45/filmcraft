@@ -174,11 +174,11 @@ fn adjustment_layer_opacity_mixes_code_values() {
     }
 }
 
-/// The GPU compositor mixes in linear light, so with the setting off a frame that mixes pictures
-/// plans as one CPU image (and so matches the CPU render), and a frame of one picture stays on the
-/// GPU; with the setting on both plan as layers.
+/// Every frame of a display-space sequence plans for the GPU as a [`plan::FramePlan::Display`]
+/// plan, and the CPU executor of that plan (the GPU compositor's reference) gives the CPU render's
+/// picture: two mixed pictures, one picture over nothing, and in linear light the same as before.
 #[test]
-fn display_frames_that_mix_go_to_the_cpu() {
+fn display_frames_plan_for_the_gpu_and_execute_like_the_render() {
     for linear in [false, true] {
         let (mut p, seq, mut map) = project(linear);
         let white = matte(&mut p, &mut map, [1.0, 1.0, 1.0, 1.0]);
@@ -186,14 +186,15 @@ fn display_frames_that_mix_go_to_the_cpu() {
         place(&mut p, seq, 0, white, 0, 48);
         let top = place(&mut p, seq, 1, black, 24, 24);
         set_opacity(&mut p, seq, top, 50.0);
-        let one = plan::plan_frame(&p, seq, R.tick_of(5), RenderOptions::default(), plan::DeviceCaps::ALL, &map);
-        assert!(!matches!(one, plan::FramePlan::Image(_)), "linear={linear}: one picture is planned for the GPU");
-        let two = plan::plan_frame(&p, seq, R.tick_of(30), RenderOptions::default(), plan::DeviceCaps::ALL, &map);
-        assert_eq!(matches!(two, plan::FramePlan::Image(_)), !linear, "linear={linear}");
-        let cpu = render_sequence(&p, seq, R.tick_of(30), RenderOptions::default(), &map);
-        let planned = plan::execute_cpu(&two);
-        for (a, b) in cpu.px.iter().zip(&planned.px) {
-            assert!((a - b).abs() < 2e-3, "linear={linear}: plan matches the CPU render");
+        for f in [5, 30] {
+            let plan = plan::plan_frame(&p, seq, R.tick_of(f), RenderOptions::default(), plan::DeviceCaps::ALL, &map);
+            assert_eq!(matches!(plan, plan::FramePlan::Display(_)), !linear, "linear={linear} frame {f}");
+            assert!(!matches!(plan, plan::FramePlan::Image(_)), "linear={linear} frame {f}: planned for the GPU");
+            let cpu = render_sequence(&p, seq, R.tick_of(f), RenderOptions::default(), &map);
+            let planned = plan::execute_cpu(&plan);
+            for (a, b) in cpu.px.iter().zip(&planned.px) {
+                assert!((a - b).abs() < 2e-3, "linear={linear} frame {f}: plan {b} vs render {a}");
+            }
         }
     }
 }
@@ -248,15 +249,16 @@ fn a_fade_over_nothing_is_the_code_value_times_alpha() {
         assert!((px[at] as f32 - want).abs() <= 1.0, "linear={linear}: {} (want {want})", px[at]);
         assert!((127..=128).contains(&px[at + 3]), "alpha kept: {}", px[at + 3]);
         let plan = plan::plan_frame(&p, seq, R.tick_of(5), RenderOptions::default(), plan::DeviceCaps::ALL, &map);
-        assert_eq!(matches!(plan, plan::FramePlan::Image(_)), !linear, "linear={linear}");
+        assert_eq!(matches!(plan, plan::FramePlan::Display(_)), !linear, "linear={linear}");
+        let planned = plan::execute_cpu(&plan).over_black_with_alpha_rgba8();
+        assert!(planned.iter().zip(&px).all(|(a, b)| a.abs_diff(*b) <= 1), "linear={linear}: the plan gives the render's bytes");
     }
 }
 
-/// A Transform zoom on a plain adjustment layer over one opaque picture (his zoom punches) mixes
-/// nothing, so it stays on the GPU with the setting off; at 50 % the adjustment layer mixes and
-/// plans on the CPU.
+/// Adjustment layers plan for the GPU in display space too (a zoom, and a faded one), and the plan
+/// executes like the render: the effects run on linear light, the mixing on code values.
 #[test]
-fn a_plain_adjustment_layer_over_one_picture_stays_on_the_gpu() {
+fn adjustment_layers_plan_for_the_gpu_in_display_space() {
     let (mut p, seq, mut map) = project(false);
     let cam = matte(&mut p, &mut map, [0.3, 0.5, 0.7, 1.0]);
     place(&mut p, seq, 0, cam, 0, 48);
@@ -266,12 +268,18 @@ fn a_plain_adjustment_layer_over_one_picture_stays_on_the_gpu() {
     {
         let (_, it) = p.sequence_mut(seq).unwrap().find_item_mut(a).unwrap();
         let mut tf = filmcraft_project::find_effect("transform").unwrap().instance();
-        tf.params.get_mut("scale_height").unwrap().value = ParamValue::Float(120.0);
+        tf.params.get_mut("scale_height").unwrap().value = ParamValue::Float(80.0);
         it.effects.insert(0, tf);
     }
-    let zoom = plan::plan_frame(&p, seq, R.tick_of(5), RenderOptions::default(), plan::DeviceCaps::ALL, &map);
-    assert!(!matches!(zoom, plan::FramePlan::Image(_)), "the zoom stays on the GPU");
-    set_opacity(&mut p, seq, a, 50.0);
-    let faded = plan::plan_frame(&p, seq, R.tick_of(5), RenderOptions::default(), plan::DeviceCaps::ALL, &map);
-    assert!(matches!(faded, plan::FramePlan::Image(_)), "a faded adjustment layer mixes: CPU");
+    for op in [100.0, 50.0] {
+        set_opacity(&mut p, seq, a, op);
+        let plan = plan::plan_frame(&p, seq, R.tick_of(5), RenderOptions::default(), plan::DeviceCaps::ALL, &map);
+        let cpu = render_sequence(&p, seq, R.tick_of(5), RenderOptions::default(), &map);
+        let planned = plan::execute_cpu(&plan);
+        let worst = cpu.px.iter().zip(&planned.px).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        if op >= 100.0 {
+            assert!(matches!(plan, plan::FramePlan::Display(_)), "the zoom plans for the GPU");
+        }
+        assert!(worst < 2e-3, "opacity {op}: plan vs render {worst}");
+    }
 }

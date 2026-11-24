@@ -338,24 +338,50 @@ fn seq_canvas(project: &Project, seq: &Sequence, t: Tick, opts: RenderOptions, s
             None => {}
         }
     }
-    // Composite in Linear Color off: a picture left partly transparent at the top (a fade from
-    // black, an overlay over nothing) shows over black in code values, as Premiere's does
-    if opts.depth == 0
-        && display
-        && let Some(img) = canvas.img.as_mut()
-    {
-        blend::display_over_black(img);
+    // Composite in Linear Color off: captions mix in code values like the layers (as the GPU plan
+    // draws them), and a picture left partly transparent at the top (a fade from black, an overlay
+    // over nothing) shows over black in code values, as Premiere's does
+    let display_top = opts.depth == 0 && display;
+    if display_top {
+        if opts.captions {
+            for o in caption_overlays(seq, t, w, h) {
+                caption_in_display(canvas.get(), &o);
+            }
+        }
+        if let Some(img) = canvas.img.as_mut() {
+            blend::display_over_black(img);
+        }
     }
     if opts.depth == 0 && !opts.working_output && !colorman::display_is_identity(&seq.settings.color) {
         colorman::to_display(canvas.get(), &seq.settings.color);
     }
     // (a nested sequence's captions are part of its picture: see `base_layer`)
-    if opts.captions {
+    if opts.captions && !display_top {
         for o in caption_overlays(seq, t, w, h) {
             o.composite_onto(&mut canvas.get().px, w, h);
         }
     }
     canvas
+}
+
+/// A caption overlay composited over `canvas` in code values (Composite in Linear Color off), the
+/// part of it inside the canvas only.
+fn caption_in_display(canvas: &mut Image, o: &filmcraft_captions::burn::Overlay) {
+    let (x0, y0) = (o.x.max(0) as usize, o.y.max(0) as usize);
+    let (sx, sy) = ((i64::from(o.x.max(0)) - i64::from(o.x)) as usize, (i64::from(o.y.max(0)) - i64::from(o.y)) as usize);
+    if sx >= o.w || sy >= o.h || o.px.len() != o.w * o.h * 4 {
+        return;
+    }
+    let (w, h) = (o.w - sx, o.h - sy);
+    let mut px = Vec::with_capacity(w * h * 4);
+    for y in sy..o.h {
+        if let Some(row) = o.px.get((y * o.w + sx) * 4..(y + 1) * o.w * 4) {
+            px.extend_from_slice(row);
+        }
+    }
+    if px.len() == w * h * 4 {
+        blend::composite_at_in(canvas, &Image { w, h, px }, x0, y0, 1.0, Blend::Normal, true);
+    }
 }
 
 fn is_adjustment(project: &Project, item: &TrackItem) -> bool {

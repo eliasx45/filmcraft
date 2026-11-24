@@ -88,6 +88,13 @@ pub enum FramePlan {
     Composite { width: usize, height: usize, steps: Vec<PlanStep> },
     /// The CPU produced the final image (fallback).
     Image(crate::Image),
+    /// The inner plan composited on display-encoded values: a sequence with Composite in Linear
+    /// Color off ([`filmcraft_project::SequenceSettings::display_compositing`]). Its layers,
+    /// transitions and adjustment layers mix code values as `render_sequence` does for such a
+    /// sequence ([`crate::blend::composite_in`] with `display`), and what is left partly
+    /// transparent shows over black as code value × alpha ([`crate::blend::display_over_black`]).
+    /// [`plan_frame`] never wraps an [`FramePlan::Image`] (already the finished picture).
+    Display(Box<FramePlan>),
 }
 
 #[derive(Clone)]
@@ -209,6 +216,7 @@ impl FramePlan {
     pub fn source_bytes(&self) -> usize {
         let layers = |ls: &[PlanLayer]| ls.iter().map(|l| l.frame.byte_size()).sum::<usize>();
         match self {
+            Self::Display(inner) => inner.source_bytes(),
             Self::Image(img) => img.px.len() * size_of::<f32>(),
             Self::Layers { layers: ls, .. } => layers(ls),
             Self::Composite { steps, .. } => steps
@@ -226,6 +234,7 @@ impl FramePlan {
     pub fn max_side(&self) -> usize {
         let layer_side = |ls: &[PlanLayer]| ls.iter().map(|l| l.frame.width.max(l.frame.height) as usize).max().unwrap_or(0);
         match self {
+            Self::Display(inner) => inner.max_side(),
             Self::Image(img) => img.w.max(img.h),
             Self::Layers { width, height, layers } => (*width).max(*height).max(layer_side(layers)),
             Self::Composite { width, height, steps } => steps
@@ -298,7 +307,8 @@ pub fn plan_frame(project: &Project, seq_id: ItemId, t: Tick, opts: RenderOption
     if layers.exhausted {
         return FramePlan::Image(crate::render_sequence(project, seq_id, t, opts, sources));
     }
-    layers.finish(w, h)
+    let plan = layers.finish(w, h);
+    if seq.settings.display_compositing() { FramePlan::Display(Box::new(plan)) } else { plan }
 }
 
 /// Whether [`plan_frame`] hands the frame at `t` back as one CPU image ([`FramePlan::Image`]) for
@@ -310,63 +320,9 @@ pub fn is_cpu_frame(project: &Project, seq_id: ItemId, t: Tick, opts: RenderOpti
 
 /// The frames [`plan_frame`] does not plan: an HDR / wide-gamut sequence composites and converts
 /// on the CPU, and so does a frame with an adjustment layer the device (`caps`) can't run or a
-/// complex transition anywhere at `t`, and a frame that mixes layers on a sequence with Composite
-/// in Linear Color off (the GPU compositor mixes in linear light) (whole-frame fallback).
+/// complex transition anywhere at `t` (whole-frame fallback).
 fn whole_frame_on_cpu(project: &Project, seq: &Sequence, t: Tick, scale: f32, caps: DeviceCaps) -> bool {
-    !seq.settings.color.is_plain() || display_mix_at(project, seq, t) || !layered_at(project, seq, t, scale, caps)
-}
-
-/// Whether `seq` composites in display space ([`filmcraft_project::SequenceSettings::display_compositing`])
-/// and its frame at `t` may come out differently from the GPU compositor's linear-light mix: a
-/// transition, two or more visible pictures, an adjustment layer that is faded, masked or blended,
-/// or one picture that is not plain and opaque (it may leave pixels partly transparent, which show
-/// over black in code values; see [`crate::blend::display_over_black`]). One opaque picture placed
-/// as it is, under any number of plain adjustment layers (a Transform zoom), comes out the same in
-/// either space and stays on the GPU.
-pub(crate) fn display_mix_at(project: &Project, seq: &Sequence, t: Tick) -> bool {
-    if !seq.settings.display_compositing() {
-        return false;
-    }
-    let mut layers = Vec::new();
-    for tr in seq.video_tracks.iter().filter(|tr| tr.enabled) {
-        if tr.transitions.iter().any(|x| x.range().contains(t)) {
-            return true;
-        }
-        if let Some(it) = tr.item_at(t).filter(|it| it.enabled) {
-            if is_adjustment(project, it) {
-                // at 100 %, Normal and unmasked an adjustment layer replaces the picture under it
-                // with that picture adjusted: nothing is mixed (what a Transform moves off leaves
-                // only an anti-aliased edge)
-                let (op, bl) = crate::opacity_blend(it, it.effect_time_at(t));
-                if op >= 1.0 && bl == Blend::Normal && !it.has_opacity_masks() {
-                    continue;
-                }
-                return true;
-            }
-            layers.push(it);
-        }
-    }
-    match layers.as_slice() {
-        [] => false,
-        [it] => !plain_opaque_picture(project, seq, it, t),
-        _ => true,
-    }
-}
-
-/// A media clip whose picture has no alpha, drawn as it is: Opacity 100 % Normal, no masks, no
-/// standard effects, and Motion mapping its frame onto the sequence frame pixel for pixel.
-fn plain_opaque_picture(project: &Project, seq: &Sequence, it: &TrackItem, t: Tick) -> bool {
-    let Some(media) = project.item(it.item).and_then(|p| p.as_media()) else { return false };
-    let Some(video) = media.info.video.as_ref() else { return false };
-    let mt = it.effect_time_at(t);
-    let (op, bl) = crate::opacity_blend(it, mt);
-    !video.has_alpha
-        && op >= 1.0
-        && bl == Blend::Normal
-        && !it.has_opacity_masks()
-        && !it.effects.iter().any(|e| e.enabled && e.def().is_some_and(|d| !d.intrinsic))
-        && (video.width, video.height) == (seq.settings.width, seq.settings.height)
-        && near_identity(&motion_matrix(seq, it, (video.width, video.height), Some(media.pixel_aspect()), mt))
+    !seq.settings.color.is_plain() || !layered_at(project, seq, t, scale, caps)
 }
 
 fn is_adjustment(project: &Project, it: &TrackItem) -> bool {
@@ -534,7 +490,8 @@ fn push_tracks(sc: Scene, layers: &mut PlanStack) {
 fn nest_is_plain(project: &Project, seq: &Sequence, nested: &Sequence, ft: Tick, scale: f32, caps: DeviceCaps) -> bool {
     nested.settings.color == seq.settings.color
         && (nested.settings.width, nested.settings.height) == (seq.settings.width, seq.settings.height)
-        && !display_mix_at(project, nested, ft)
+        // its layers join the parent's plan, which mixes in the parent's space
+        && nested.settings.display_compositing() == seq.settings.display_compositing()
         && layered_at(project, nested, ft, scale, caps)
         && !nested.video_tracks.iter().any(|tr| tr.enabled && tr.item_at(ft).is_some_and(|i| i.enabled && is_adjustment(project, i)))
         && !nested.video_tracks.iter().any(|tr| tr.enabled && tr.transitions.iter().any(|t| t.range().contains(ft) && !simple_transition(&t.effect.effect)))
@@ -755,21 +712,43 @@ pub fn effect_image_with(frame: &VideoFrame, fx: &LayerFx, input: Option<&filmcr
 
 /// Execute a plan on the CPU (reference for the GPU compositor).
 pub fn execute_cpu(plan: &FramePlan) -> crate::Image {
+    execute_cpu_in(plan, false)
+}
+
+/// [`execute_cpu`] mixing in linear light or, with `display`, in code values.
+fn execute_cpu_in(plan: &FramePlan, display: bool) -> crate::Image {
     match plan {
+        FramePlan::Display(inner) => {
+            if let FramePlan::Image(img) = inner.as_ref() {
+                return img.clone();
+            }
+            let mut img = execute_cpu_in(inner, true);
+            crate::blend::display_over_black(&mut img);
+            img
+        }
         FramePlan::Image(img) => img.clone(),
         FramePlan::Composite { width, height, steps } => {
             let mut canvas = crate::Image::new(*width, *height);
             for step in steps {
                 match step {
-                    PlanStep::Layers(layers) => execute_layers(&mut canvas, layers),
+                    PlanStep::Layers(layers) => execute_layers(&mut canvas, layers, display),
                     PlanStep::Transition { inputs, effect, progress, scale } => {
-                        let [a, b] = inputs.each_ref().map(|layers| {
+                        let [mut a, mut b] = inputs.each_ref().map(|layers| {
                             let mut input = crate::Image::new(*width, *height);
-                            execute_layers(&mut input, layers);
+                            execute_layers(&mut input, layers, display);
                             input
                         });
-                        let mixed = crate::transitions::apply_scaled(effect, &a, &b, *progress, *scale);
-                        crate::blend::composite(&mut canvas, &mixed, 1.0, Blend::Normal);
+                        // as `render_sequence`: a transition mixes code values in display space
+                        let coded = display && !crate::transitions::linear_light(effect);
+                        if coded {
+                            crate::blend::to_display(&mut a);
+                            crate::blend::to_display(&mut b);
+                        }
+                        let mut mixed = crate::transitions::apply_scaled(effect, &a, &b, *progress, *scale);
+                        if coded {
+                            crate::blend::from_display(&mut mixed);
+                        }
+                        crate::blend::composite_in(&mut canvas, &mixed, 1.0, Blend::Normal, display);
                     }
                     PlanStep::Adjust { ops } => {
                         for op in ops {
@@ -782,7 +761,7 @@ pub fn execute_cpu(plan: &FramePlan) -> crate::Image {
         }
         FramePlan::Layers { width, height, layers } => {
             let mut canvas = crate::Image::new(*width, *height);
-            execute_layers(&mut canvas, layers);
+            execute_layers(&mut canvas, layers, display);
             canvas
         }
     }
@@ -819,7 +798,7 @@ fn turned(img: crate::Image, q: u8) -> crate::Image {
     crate::Image { w: ow, h: oh, px }
 }
 
-fn execute_layers(canvas: &mut crate::Image, layers: &[PlanLayer]) {
+fn execute_layers(canvas: &mut crate::Image, layers: &[PlanLayer], display: bool) {
     let (width, height) = (canvas.w, canvas.h);
     for l in layers {
         let src = match &l.fx {
@@ -831,7 +810,7 @@ fn execute_layers(canvas: &mut crate::Image, layers: &[PlanLayer]) {
         } else {
             src.transformed(width, height, &l.matrix)
         };
-        crate::blend::composite(canvas, &placed, l.opacity, l.blend);
+        crate::blend::composite_in(canvas, &placed, l.opacity, l.blend, display);
     }
 }
 
