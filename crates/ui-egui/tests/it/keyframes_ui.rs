@@ -827,8 +827,10 @@ fn effect_controls_graphs_zoom_with_the_wheel_resize_and_fit_on_double_click() {
     let taller = d.rect("effectControls.scale.graph");
     assert!(taller[3] > graph[3] + 30.0, "{graph:?} → {taller:?}");
 
-    // a double-click on empty graph space fits it all again
-    d.ok("ui.click", json!({"id": "effectControls.scale.graph", "fx": 0.97, "fy": 0.97, "count": 2}));
+    // a double-click on empty graph space fits it all again (not at the graph's right edge: the
+    // taller graphs overflow the rows, and the rows' scroll bar sits over the lane's last pixels at
+    // the panel's right edge, #643)
+    d.ok("ui.click", json!({"id": "effectControls.scale.graph", "fx": 0.9, "fy": 0.97, "count": 2}));
     d.frames(3);
     assert!(d.harness.state().ui.ec_graph.is_fit(), "{:?}", d.harness.state().ui.ec_graph);
     let fitted = point(&mut d, times[1])[0] - point(&mut d, times[0])[0];
