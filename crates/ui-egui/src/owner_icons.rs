@@ -81,7 +81,7 @@ struct Loaded {
 }
 
 fn load(ctx: &Context, icon: Icon) -> Option<Loaded> {
-    let id = egui::Id::new(("owner-icon", icon));
+    let id = egui::Id::unique(("owner-icon", icon));
     if let Some(cached) = ctx.data(|d| d.get_temp::<Option<Loaded>>(id)) {
         return cached;
     }
@@ -124,7 +124,7 @@ mod tests {
         let ctx = Context::default();
         for (icon, coloured) in [(Icon::Razor, false), (Icon::Sequence, true)] {
             let texture = ctx.load_texture("t", egui::ColorImage::filled([1, 1], Color32::WHITE), Default::default());
-            ctx.data_mut(|d| d.insert_temp(egui::Id::new(("owner-icon", icon)), Some(Loaded { texture, coloured })));
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique(("owner-icon", icon)), Some(Loaded { texture, coloured })));
         }
         let tint = Color32::from_gray(100);
         let mut output = ctx.run_ui(Default::default(), |ui| {

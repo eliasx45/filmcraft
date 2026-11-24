@@ -19,7 +19,7 @@ struct Draft {
     error: String,
 }
 fn draft_id() -> egui::Id {
-    egui::Id::new("effectcraft-link-dialog")
+    egui::Id::unique("effectcraft-link-dialog")
 }
 
 pub fn open(app: &FilmcraftApp, ctx: &egui::Context, relink: bool) -> Result<Value, String> {
@@ -41,7 +41,7 @@ pub fn open(app: &FilmcraftApp, ctx: &egui::Context, relink: bool) -> Result<Val
 }
 
 fn refusal_id() -> egui::Id {
-    egui::Id::new("effectcraft-replace-refused")
+    egui::Id::unique("effectcraft-replace-refused")
 }
 
 /// Shows why Replace with EffectCraft Composition didn't start, in a dialog (the status bar
@@ -224,7 +224,7 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
 }
 
 pub fn open_manager(ctx: &egui::Context) {
-    ctx.data_mut(|m| m.insert_temp(egui::Id::new("effectcraft-links-manager"), true));
+    ctx.data_mut(|m| m.insert_temp(egui::Id::unique("effectcraft-links-manager"), true));
 }
 
 pub fn hint(app: &FilmcraftApp) -> Option<String> {
@@ -250,7 +250,7 @@ pub fn hint(app: &FilmcraftApp) -> Option<String> {
 }
 
 fn manager(app: &mut FilmcraftApp, ctx: &egui::Context) {
-    let id = egui::Id::new("effectcraft-links-manager");
+    let id = egui::Id::unique("effectcraft-links-manager");
     if !ctx.data(|m| m.get_temp::<bool>(id)).unwrap_or(false) {
         return;
     }

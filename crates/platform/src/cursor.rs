@@ -4,7 +4,7 @@
 //! or macOS (it only reports hovered and dropped files), so the UI cannot learn where a drop landed.
 //!
 //! This is the one non-media OS call in this crate: `crates/platform` is the only crate allowed
-//! `unsafe` (AGENTS.md §0.3, ADR 0001), so the single `GetCursorPos` call lives here rather than
+//! `unsafe` (AGENTS.md rule 13, `unsafe`, ADR 0001), so the single `GetCursorPos` call lives here rather than
 //! in the UI. macOS needs no `unsafe`: the `objc2-core-graphics` `CGEvent` calls are safe wrappers.
 //! Both are read-only, have a safe `Option`-returning API, and every other platform (and a failed
 //! call) falls back to the last pointer position egui saw. Drop this once winit reports the

@@ -7,6 +7,7 @@
 //! decoder.
 #![cfg(target_os = "macos")]
 
+#[path = "it/common/mod.rs"]
 mod common;
 
 use std::path::{Path, PathBuf};

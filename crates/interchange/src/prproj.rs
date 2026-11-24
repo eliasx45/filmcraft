@@ -318,8 +318,10 @@ impl<'a, 'i> Imp<'a, 'i, '_> {
             if let Some(t) = self.objects.at(item, &["ClipTrackItem", "TailTransition"]) {
                 tails.insert(t.id(), (clip.id, clip.end()));
             }
-            if self.b.place(seq, kind, index, clip) != index {
-                self.report.warn("overlapping clips on one track; the later one was moved to a new track");
+            match self.b.place(seq, kind, index, clip) {
+                Some(placed) if placed == index => {}
+                Some(_) => self.report.warn("overlapping clips on one track; the later one was moved to a new track"),
+                None => self.report.warn(format!("a clip needed more than {} tracks and was left out", crate::common::MAX_IMPORTED_TRACKS)),
             }
         }
         for t in self.objects.list(node, &["ClipTrack", "TransitionItems", "TrackItems"], "TrackItem") {

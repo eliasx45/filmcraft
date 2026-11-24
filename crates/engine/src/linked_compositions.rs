@@ -222,7 +222,7 @@ pub fn poll(s: &mut Session) {
                         let id = project.add_item(
                             &format!("EffectCraft Composition {}", link.composition_id),
                             Label::Purple,
-                            ItemKind::Media(MediaClip {
+                            ItemKind::Media(Box::new(MediaClip {
                                 media: MediaRef::File { path: path.clone() },
                                 info,
                                 interpret: Default::default(),
@@ -232,7 +232,7 @@ pub fn poll(s: &mut Session) {
                                 offline: false,
                                 proxy: None,
                                 identity: None,
-                            }),
+                            })),
                             None,
                         );
                         project.linked_compositions.insert(id, link);
@@ -382,7 +382,17 @@ fn selected(s: &Session, p: &Value, command: &str) -> Result<ItemId> {
 }
 
 pub fn commands() -> Vec<CommandSpec> {
-    let spec = |id, label, menu, params, run| CommandSpec { id, label, menu, shortcut: None, params, enabled: always, run, journal: true };
+    let spec = |id, label, menu, params, run| CommandSpec {
+        id,
+        label,
+        menu,
+        shortcut: None,
+        params,
+        enabled: always,
+        run,
+        journal: true,
+        named: crate::commands::NamedKeys::NONE,
+    };
     vec![
         spec("link.configure", "Configure EffectCraft Renderer", &[], r#"{"executable":str}"#, |s, p| {
             let path = str_p(p, "executable").ok_or_else(|| bad("link.configure", "need executable path"))?;

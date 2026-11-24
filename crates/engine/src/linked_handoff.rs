@@ -223,7 +223,7 @@ impl Plan {
             let item = project.add_item(
                 "EffectCraft Composition",
                 Label::Purple,
-                ItemKind::Media(MediaClip {
+                ItemKind::Media(Box::new(MediaClip {
                     media: MediaRef::File { path: cache.path.clone() },
                     info,
                     interpret: Default::default(),
@@ -233,7 +233,7 @@ impl Plan {
                     offline: false,
                     proxy: None,
                     identity: None,
-                }),
+                })),
                 None,
             );
             project.linked_compositions.insert(item, link);

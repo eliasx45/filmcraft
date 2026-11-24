@@ -1,6 +1,8 @@
-//! zlib / DEFLATE decompression (RFC 1950 / RFC 1951), written from the RFCs for OpenEXR's ZIP
-//! compression. Every input is hostile: truncated streams, invalid codes, distances before the start
-//! and output beyond the caller's limit are errors, never panics.
+//! zlib / gzip / DEFLATE decompression (RFC 1950 / RFC 1952 / RFC 1951), written from the RFCs.
+//! OpenEXR's ZIP compression now goes through `craft_exr`; this module stays for the gzip of
+//! Premiere `.prproj` projects (`filmcraft-interchange`). Every input is hostile: truncated streams,
+//! invalid codes, distances before the start and output beyond the caller's limit are errors, never
+//! panics.
 
 /// Why a stream did not decompress.
 pub type Error = &'static str;
