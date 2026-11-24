@@ -12,6 +12,7 @@
 pub mod audio;
 pub mod audio_fx;
 pub mod blend;
+mod circle;
 pub mod color_match;
 pub mod colorman;
 pub mod effects;

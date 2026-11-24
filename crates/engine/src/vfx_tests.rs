@@ -242,3 +242,46 @@ fn transition_duration_is_clamped_to_what_the_cut_supports() {
         preview_transition(&s, &json!({"effect": "cross_dissolve", "clip": clips[1].0, "edge": "in", "frames": 5}), TrackKind::Video).unwrap_err().to_string();
     assert!(err.contains("no room for a transition"), "{err}");
 }
+
+/// The face-cam bubble through the command layer, as an agent builds it: Circle by name, Blending
+/// Mode by option name (Stencil Alpha), Edge / Feather / Invert, published by `effects.list`, one
+/// undo step each; hostile values are refused or render safely.
+#[test]
+fn circle_stencil_alpha_through_commands() {
+    let mut s = demo();
+    let clip = first_v1_clip(&s);
+    s.execute("effects.apply", json!({"clips": [clip], "effect": "Circle"})).unwrap();
+    let list = s.execute("effects.list", json!({"kind": "Video", "detail": true})).unwrap();
+    let circle = list.as_array().unwrap().iter().find(|e| e["id"] == "circle").unwrap().clone();
+    let ids: Vec<_> = circle["paramInfo"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap().to_string()).collect();
+    assert_eq!(ids, ["center", "radius", "edge", "thickness", "feather_outer", "feather_inner", "invert", "color", "opacity", "blend"]);
+    let blend = circle["paramInfo"].as_array().unwrap().iter().find(|p| p["id"] == "blend").unwrap();
+    assert!(blend.to_string().contains("Stencil Alpha"), "{blend}");
+    for (param, value) in [
+        ("blend", json!("Stencil Alpha")),
+        ("edge", json!("thickness")),
+        ("thickness", json!(12.0)),
+        ("feather_outer", json!(8.0)),
+        ("invert", json!(true)),
+        ("radius", json!(260.0)),
+        ("center", json!([985.0, 300.0])),
+    ] {
+        s.execute("effects.setParam", json!({"clip": clip, "effect": "circle", "param": param, "value": value})).unwrap();
+    }
+    let e = s.active_sequence().unwrap().find_item(filmcraft_project::ClipId(clip)).unwrap().1.effect("circle").unwrap().clone();
+    assert_eq!(e.param("blend").unwrap().value, filmcraft_project::ParamValue::Choice(2));
+    assert_eq!(e.param("edge").unwrap().value, filmcraft_project::ParamValue::Choice(2));
+    assert_eq!(e.param("invert").unwrap().value, filmcraft_project::ParamValue::Bool(true));
+    // a choice name that does not exist and a negative feather are refused, the project unchanged
+    let before = s.project.to_json();
+    assert!(s.execute("effects.setParam", json!({"clip": clip, "effect": "circle", "param": "blend", "value": "Stencil Luma"})).is_err());
+    assert!(s.execute("effects.setParam", json!({"clip": clip, "effect": "circle", "param": "feather_outer", "value": -3.0})).is_err());
+    assert!(s.execute("effects.setParam", json!({"clip": clip, "effect": "circle", "param": "thickness", "value": f64::MAX})).is_err());
+    assert_eq!(s.project.to_json(), before);
+    // an out-of-range index stored anyway renders (as Normal), never panics
+    let _ = s.execute("effects.setParam", json!({"clip": clip, "effect": "circle", "param": "blend", "value": 4096}));
+    let img = s.render_program(0.125).unwrap();
+    assert!(img.px.iter().all(|v| v.is_finite()));
+    // undo walks back through the edits
+    s.execute("edit.undo", json!({})).unwrap();
+}

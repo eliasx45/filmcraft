@@ -423,27 +423,7 @@ pub fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
                 dec([sc[0] + (ec[0] - sc[0]) * t, sc[1] + (ec[1] - sc[1]) * t, sc[2] + (ec[2] - sc[2]) * t])
             });
         }
-        "circle" => {
-            let c = point(e, "center", cx, img);
-            let r = f(e, "radius", cx) * cx.px_scale;
-            let col = color(e, "color", cx);
-            let op = f(e, "opacity", cx) / 100.0;
-            let lc = dec([col[0], col[1], col[2]]);
-            let w = img.w;
-            img.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
-                for x in 0..w {
-                    let d = ((x as f64 + 0.5 - c.x).hypot(y as f64 + 0.5 - c.y)) as f32;
-                    let a = (r - d + 0.5).clamp(0.0, 1.0) * op;
-                    if a > 0.0 {
-                        let p = &mut row[x * 4..x * 4 + 4];
-                        for k in 0..3 {
-                            p[k] = lc[k] * a + p[k] * (1.0 - a);
-                        }
-                        p[3] = a + p[3] * (1.0 - a);
-                    }
-                }
-            });
-        }
+        "circle" => crate::circle::apply(img, e, cx),
         "grid" => {
             let size = (f(e, "size", cx) * cx.px_scale).max(1.0);
             let border = f(e, "border", cx) * cx.px_scale;

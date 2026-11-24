@@ -171,6 +171,83 @@ pub const BLEND_MODES: &[&str] = &[
     "Luminosity",
 ];
 
+/// Circle's Edge: a disc (None) or a ring. Edge Radius: the ring lies between Radius and the
+/// Edge Radius slider. Thickness: a ring that wide, centred on Radius. Thickness * Radius: the
+/// ring's width is Thickness percent of Radius, so it grows with the circle; Thickness & Feather *
+/// Radius scales both feathers by Radius the same way.
+pub const CIRCLE_EDGES: &[&str] = &["None", "Edge Radius", "Thickness", "Thickness * Radius", "Thickness & Feather * Radius"];
+pub const CIRCLE_EDGE_NONE: u32 = 0;
+pub const CIRCLE_EDGE_RADIUS: u32 = 1;
+/// Circle's Blending Mode: how the circle meets the clip it is applied to. None leaves only the
+/// circle; Normal draws it over the clip; Stencil Alpha keeps the clip only inside the circle (a
+/// round crop, e.g. a face-cam bubble) and Silhouette Alpha only outside it, using the circle's
+/// shape, feather and opacity but not its colour; the rest blend its colour like the Opacity
+/// blend modes. Stencil Alpha is index 2, the value Premiere projects store for it.
+pub const CIRCLE_BLEND_MODES: &[&str] = &[
+    "None",
+    "Normal",
+    "Stencil Alpha",
+    "Silhouette Alpha",
+    "Add",
+    "Multiply",
+    "Screen",
+    "Overlay",
+    "Soft Light",
+    "Hard Light",
+    "Color Dodge",
+    "Color Burn",
+    "Darken",
+    "Lighten",
+    "Difference",
+    "Exclusion",
+    "Hue",
+    "Saturation",
+    "Color",
+    "Luminosity",
+];
+pub const CIRCLE_BLEND_NONE: u32 = 0;
+pub const CIRCLE_BLEND_NORMAL: u32 = 1;
+pub const CIRCLE_BLEND_STENCIL_ALPHA: u32 = 2;
+pub const CIRCLE_BLEND_SILHOUETTE_ALPHA: u32 = 3;
+
+fn static_choice(e: &EffectInstance, id: &str) -> Option<u32> {
+    match e.param(id).map(|p| &p.value) {
+        Some(ParamValue::Choice(c)) => Some(*c),
+        _ => None,
+    }
+}
+
+/// Circle's Edge on `e` (None for a missing or unknown value).
+pub fn circle_edge(e: &EffectInstance) -> u32 {
+    static_choice(e, "edge").filter(|c| (*c as usize) < CIRCLE_EDGES.len()).unwrap_or(CIRCLE_EDGE_NONE)
+}
+
+/// Circle's Blending Mode on `e`. A Circle saved before the parameter existed drew over the clip,
+/// so a missing (or unknown) value is Normal.
+pub fn circle_blend(e: &EffectInstance) -> u32 {
+    static_choice(e, "blend").filter(|c| (*c as usize) < CIRCLE_BLEND_MODES.len()).unwrap_or(CIRCLE_BLEND_NORMAL)
+}
+
+/// The label Effect Controls shows for `pd` on `e`: Circle's Thickness slider is the ring's inner
+/// radius while Edge is Edge Radius, and is labelled so.
+pub fn param_label(e: &EffectInstance, pd: &ParamDef) -> &'static str {
+    if e.effect == "circle" && pd.id == "thickness" && circle_edge(e) == CIRCLE_EDGE_RADIUS { "Edge Radius" } else { pd.label }
+}
+
+/// Whether `param` of `e` does nothing to the picture with `e`'s other settings, so Effect Controls
+/// greys its row out: Circle's Thickness and Feather Inner Edge without an Edge (a disc has no
+/// inner edge), and its Color under Stencil / Silhouette Alpha (only the circle's shape counts).
+pub fn param_inert(e: &EffectInstance, param: &str) -> bool {
+    if e.effect != "circle" {
+        return false;
+    }
+    match param {
+        "thickness" | "feather_inner" => circle_edge(e) == CIRCLE_EDGE_NONE,
+        "color" => matches!(circle_blend(e), CIRCLE_BLEND_STENCIL_ALPHA | CIRCLE_BLEND_SILHOUETTE_ALPHA),
+        _ => false,
+    }
+}
+
 pub(crate) fn f(id: &'static str, label: &'static str, def: f64, min: f64, max: f64, unit: &'static str) -> ParamDef {
     ParamDef {
         id,
@@ -790,8 +867,15 @@ fn build_effects() -> Vec<EffectDef> {
             vec![
                 pt("center", "Center", f64::NAN, f64::NAN),
                 fs("radius", "Radius", 75.0, (0.0, 4000.0), (0.0, 400.0), "", 1),
+                ch("edge", "Edge", CIRCLE_EDGES, 0),
+                // shown as "Edge Radius" while Edge is Edge Radius (`param_label`)
+                fs("thickness", "Thickness", 10.0, (0.0, 4000.0), (0.0, 100.0), "", 1),
+                grp(fs("feather_outer", "Feather Outer Edge", 0.0, (0.0, 4000.0), (0.0, 100.0), "", 1), "Feather"),
+                grp(fs("feather_inner", "Feather Inner Edge", 0.0, (0.0, 4000.0), (0.0, 100.0), "", 1), "Feather"),
+                b("invert", "Invert Circle", false),
                 col("color", "Color", [1.0, 1.0, 1.0, 1.0]),
                 f("opacity", "Opacity", 100.0, 0.0, 100.0, "%"),
+                ch("blend", "Blending Mode", CIRCLE_BLEND_MODES, CIRCLE_BLEND_NORMAL),
             ],
         ),
         video(
@@ -947,6 +1031,38 @@ mod tests {
         assert!(effect_defs().len() > 90);
         assert_eq!(find_effect_by_name("Gaussian Blur").unwrap().id, "gaussian_blur");
         assert_eq!(intrinsic_video().len(), 3);
+    }
+
+    /// Circle: a new instance draws over the clip (Normal); one saved before Blending Mode / Edge
+    /// existed reads as Normal / None; unknown indices fall back the same way; the contextual label
+    /// and the inert rows follow Edge and Blending Mode.
+    #[test]
+    fn circle_blend_edge_label_and_inert_rows() {
+        let def = find_effect("circle").unwrap();
+        let mut e = def.instance();
+        assert_eq!(circle_blend(&e), CIRCLE_BLEND_NORMAL);
+        assert_eq!(CIRCLE_BLEND_MODES[CIRCLE_BLEND_STENCIL_ALPHA as usize], "Stencil Alpha");
+        assert_eq!(CIRCLE_BLEND_MODES[CIRCLE_BLEND_SILHOUETTE_ALPHA as usize], "Silhouette Alpha");
+        let thickness = def.param("thickness").unwrap();
+        assert_eq!(param_label(&e, thickness), "Thickness");
+        assert!(param_inert(&e, "thickness") && param_inert(&e, "feather_inner") && !param_inert(&e, "feather_outer"));
+        assert!(!param_inert(&e, "color"));
+        e.params.get_mut("edge").unwrap().value = ParamValue::Choice(CIRCLE_EDGE_RADIUS);
+        assert_eq!(param_label(&e, thickness), "Edge Radius");
+        assert!(!param_inert(&e, "thickness") && !param_inert(&e, "feather_inner"));
+        e.params.get_mut("blend").unwrap().value = ParamValue::Choice(CIRCLE_BLEND_STENCIL_ALPHA);
+        assert!(param_inert(&e, "color") && !param_inert(&e, "opacity") && !param_inert(&e, "radius"));
+        // hostile / old values
+        e.params.get_mut("blend").unwrap().value = ParamValue::Choice(9999);
+        e.params.get_mut("edge").unwrap().value = ParamValue::Float(1.0);
+        assert_eq!((circle_blend(&e), circle_edge(&e)), (CIRCLE_BLEND_NORMAL, CIRCLE_EDGE_NONE));
+        e.params.remove("blend");
+        e.params.remove("edge");
+        assert_eq!((circle_blend(&e), circle_edge(&e)), (CIRCLE_BLEND_NORMAL, CIRCLE_EDGE_NONE));
+        // other effects are untouched
+        let blur = find_effect("gaussian_blur").unwrap();
+        assert!(!param_inert(&blur.instance(), "blurriness"));
+        assert_eq!(param_label(&blur.instance(), blur.param("blurriness").unwrap()), "Blurriness");
     }
 
     #[test]
