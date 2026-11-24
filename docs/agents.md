@@ -318,6 +318,10 @@ frames: the warning stays and the exit status is 0. The export result lists the 
 `offlineMedia` (`[{item, name, path, status, error}]`, `status` as in `media.status`: `missing`,
 `offline` or `unreadable`), and `[]` when every clip it drew was online; check before exporting with
 `exec media.status` or `exec media.findMissing`.
+`media.status {decode: true}` also decodes the first, middle and last frame (or the start of the
+sound) of each online item and adds `decode: {ok: true, checked}` or `{ok: false, seconds, error}`:
+a file that opens but whose frames do not decode is drawn as nothing and is not in `offlineMedia`,
+so check this before an export.
 
 `markers.exportCsv {path}` exports all markers in the active sequence, including colours hidden
 in the UI and markers outside In/Out, sorted by start then id. The UTF-8 CSV has a header and CRLF

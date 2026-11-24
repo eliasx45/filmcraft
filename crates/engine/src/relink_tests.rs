@@ -576,3 +576,41 @@ fn edl_media_relinked_at(fps: i64, rate: FrameRate) {
     assert_eq!(frame_rgba(&mut s, 6, 1.0).2, frame_rgba(&mut next_to_media, 6, 1.0).2, "same picture at {fps} fps");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A source that opens but whose frames do not decode, as a codec that rejects a file's slices.
+struct Undecodable(filmcraft_media::MediaInfo);
+
+impl filmcraft_media::MediaSource for Undecodable {
+    fn info(&self) -> &filmcraft_media::MediaInfo {
+        &self.0
+    }
+    fn video_frame(&self, _: filmcraft_media::FrameRequest) -> filmcraft_media::Result<std::sync::Arc<filmcraft_frame::VideoFrame>> {
+        Err(filmcraft_media::MediaError::Decode("corrupt slice 7 in picture 0".into()))
+    }
+    fn audio(&self, _: i64, _: usize, _: u32) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
+        Err(filmcraft_media::MediaError::NoStream("audio"))
+    }
+}
+
+/// `media.status` says "online" for a file that opens, whether or not its frames decode; the
+/// renderer then draws nothing for it and an export succeeds. `decode: true` decodes a few frames
+/// so an agent learns before exporting which items are unusable, and why.
+#[test]
+fn media_status_decode_reports_a_file_that_opens_but_does_not_decode() {
+    let root = tmp_dir("relink-decode");
+    let (path, items) = saved_project(&root);
+    let mut s = open(&path);
+    let st = s.execute("media.status", json!({"item": items[0].0, "decode": true})).unwrap();
+    assert_eq!(st[0]["status"], json!("online"));
+    assert_eq!(st[0]["decode"]["ok"], json!(true), "{st}");
+    // without `decode` the reply is as before
+    assert!(s.execute("media.status", json!({"item": items[0].0})).unwrap()[0].get("decode").is_none());
+    let info = s.project.item(items[1]).unwrap().as_media().unwrap().info.clone();
+    s.media.insert(items[1], std::sync::Arc::new(Undecodable(info)));
+    let st = s.execute("media.status", json!({"decode": true})).unwrap();
+    let b = st.as_array().unwrap().iter().find(|v| v["item"] == json!(items[1].0)).unwrap();
+    assert_eq!(b["status"], json!("online"), "it still opens: {b}");
+    assert_eq!(b["decode"]["ok"], json!(false), "{b}");
+    assert!(b["decode"]["error"].as_str().unwrap().contains("corrupt slice"), "{b}");
+    let _ = std::fs::remove_dir_all(&root);
+}
