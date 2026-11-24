@@ -751,6 +751,9 @@ pub const ELIAS: &[Entry] = &[
     // Timeline: Set Work Area Bar In / Out (⌥^ / ⌥$)
     ("sequence.setWorkAreaIn", "Physical+Alt+[", "Timeline"),
     ("sequence.setWorkAreaOut", "Physical+Alt+]", "Timeline"),
+    // Effect Controls: Ease In / Ease Out of the selected keyframes (⇧& / ⇧é)
+    ("keyframes.easeIn", "Physical+Shift+1", "Effect Controls"),
+    ("keyframes.easeOut", "Physical+Shift+2", "Effect Controls"),
     // Effect Controls ▸ Show Only Keyframed Properties (⇧F9)
     ("effectControls.filterKeyframed", "Shift+F9", ""),
     // Program monitor: Direct Manipulation on/off (⌘T)
