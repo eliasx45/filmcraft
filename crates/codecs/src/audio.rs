@@ -504,13 +504,40 @@ pub fn decode_pcm(data: &[u8], cfg: &filmcraft_isobmff::PcmConfig) -> Vec<Vec<f3
 /// Resample-read `frames` from planar source audio at `src_rate` into a buffer at `rate`,
 /// starting at output sample `start` (linear interpolation; the audio crate adds sinc later).
 pub fn read_resampled(src: &[Vec<f32>], src_rate: u32, start: i64, frames: usize, rate: u32) -> filmcraft_media::Result<AudioBuffer> {
+    let total = src.first().map_or(0, Vec::len);
+    read_resampled_window(src, 0, total, src_rate, start, frames, rate)
+}
+
+/// The source samples [`read_resampled`] reads for output samples `[start, start + frames)`:
+/// `(first, end)`, end exclusive, within `[0, total)`.
+fn resample_span(total: usize, src_rate: u32, start: i64, frames: usize, rate: u32) -> (usize, usize) {
+    let ratio = src_rate as f64 / rate.max(1) as f64;
+    let at = |i: i64| (i as f64 * ratio).max(0.0).floor();
+    let first = at(start).min(total as f64) as usize;
+    let last = at(start.saturating_add(frames.saturating_sub(1) as i64));
+    // the interpolation reads one sample past the last position
+    let end = (last + 2.0).min(total as f64).max(first as f64) as usize;
+    (first, end)
+}
+
+/// [`read_resampled`] from a window of the source: `src` holds source samples
+/// `[offset, offset + src[0].len())` of a source `total` samples long, and covers what
+/// [`resample_span`] asks for. The output is the same, sample for sample, as from the whole source.
+fn read_resampled_window(
+    src: &[Vec<f32>],
+    offset: usize,
+    total: usize,
+    src_rate: u32,
+    start: i64,
+    frames: usize,
+    rate: u32,
+) -> filmcraft_media::Result<AudioBuffer> {
     if rate == 0 {
         return Err(MediaError::Decode("audio sample rate must be nonzero".into()));
     }
     let ch = src.len().max(1);
     filmcraft_media::validate_audio_buffer_shape(ch, frames)?;
     let mut out = AudioBuffer::silence(rate, ch, frames);
-    let total = src.first().map_or(0, Vec::len);
     let ratio = src_rate as f64 / rate as f64;
     for i in 0..frames {
         let pos = (start + i as i64) as f64 * ratio;
@@ -522,25 +549,234 @@ pub fn read_resampled(src: &[Vec<f32>], src_rate: u32, start: i64, frames: usize
             break;
         }
         let f = (pos - i0 as f64) as f32;
+        let Some(k) = i0.checked_sub(offset) else { continue };
         for (c, s) in src.iter().enumerate() {
-            let a = s[i0];
-            let b = s.get(i0 + 1).copied().unwrap_or(a);
+            let Some(&a) = s.get(k) else { continue };
+            let b = if i0 + 1 < total { s.get(k + 1).copied().unwrap_or(a) } else { a };
             out.channels[c][i] = a + (b - a) * f;
         }
     }
     Ok(out)
 }
 
-/// A standalone audio file decoded fully into memory (audio files are small next to video).
+/// A standalone audio file. MP3 streams: it is decoded a chunk at a time as it is read, with a
+/// bounded cache, so a long track neither stalls its first play nor holds its whole decoded
+/// sound (a 10-minute 44.1 kHz stereo track is 200 MB of f32). The other formats are decoded
+/// into memory when opened.
 pub struct AudioFileSource {
     info: MediaInfo,
     rate: u32,
     samples: Vec<Vec<f32>>,
+    /// Set for a streamed file (`samples` then stays empty).
+    stream: Option<std::sync::Mutex<Mp3Stream>>,
+}
+
+/// Frames per decoded chunk of a streamed file (about 1.4 s at 48 kHz).
+const STREAM_CHUNK: u64 = 1 << 16;
+/// Decoded chunks a streamed file keeps (about 65 s, 25 MB of stereo f32).
+const STREAM_CHUNKS_KEPT: usize = 48;
+
+/// An MP3 file decoded on demand: [`craft_audio::Decoder`] seeks exactly (it backs up the
+/// decoder's pre-roll and drops what comes before the target), so a chunk decoded on its own is
+/// the same, sample for sample, as that stretch of the whole file decoded in one go.
+struct Mp3Stream {
+    dec: craft_audio::Decoder<'static>,
+    name: String,
+    channels: usize,
+    /// Frames (per channel) of the whole decoded file.
+    frames: u64,
+    /// Where the decoder's next block starts, when known (no seek needed to continue there).
+    next: Option<u64>,
+    /// Decoded audio past the end of the last chunk filled: its first frame and planar samples.
+    carry: Option<(u64, Vec<Vec<f32>>)>,
+    chunks: HashMap<u64, Arc<Vec<Vec<f32>>>>,
+    /// Chunk indices, least recently used first.
+    order: std::collections::VecDeque<u64>,
+    /// Most chunks kept ([`STREAM_CHUNKS_KEPT`]).
+    keep: usize,
+}
+
+impl Mp3Stream {
+    /// Chunk `k`: frames `[k · STREAM_CHUNK, …)`, decoded (or from the cache).
+    fn chunk(&mut self, k: u64) -> Result<Arc<Vec<Vec<f32>>>> {
+        if let Some(c) = self.chunks.get(&k).cloned() {
+            self.order.retain(|&x| x != k);
+            self.order.push_back(k);
+            return Ok(c);
+        }
+        let from = k.saturating_mul(STREAM_CHUNK);
+        let len = usize::try_from(self.frames.saturating_sub(from).min(STREAM_CHUNK)).unwrap_or(0);
+        let name = self.name.clone();
+        let c = Arc::new(guard_audio(&format!("decoding {name}"), || self.decode_span(from, len)).inspect_err(|_| {
+            // a failed or unwound decode leaves the decoder anywhere: seek before the next read
+            self.next = None;
+            self.carry = None;
+        })?);
+        self.chunks.insert(k, c.clone());
+        self.order.push_back(k);
+        self.trim();
+        Ok(c)
+    }
+
+    /// Drop the least recently used chunks past [`Mp3Stream::keep`].
+    fn trim(&mut self) {
+        while self.order.len() > self.keep.max(1) {
+            if let Some(old) = self.order.pop_front() {
+                self.chunks.remove(&old);
+            }
+        }
+    }
+
+    /// Decode frames `[from, from + len)`: continue where the decoder is, or seek there.
+    fn decode_span(&mut self, from: u64, len: usize) -> Result<Vec<Vec<f32>>> {
+        let mut out = vec![Vec::with_capacity(len); self.channels];
+        let mut have = 0usize;
+        match self.carry.take() {
+            Some((at, rest)) if at == from => {
+                let n = rest.first().map_or(0, Vec::len).min(len);
+                for (o, r) in out.iter_mut().zip(&rest) {
+                    o.extend_from_slice(r.get(..n).unwrap_or_default());
+                }
+                have = n;
+            }
+            _ if self.next == Some(from) => {}
+            _ => {
+                self.dec.seek(from).map_err(|e| CodecError::Decode(format!("{}: {e}", self.name)))?;
+                self.next = Some(from);
+            }
+        }
+        while have < len {
+            let Some(block) = self.dec.next_block().map_err(|e| CodecError::Decode(format!("{}: {e}", self.name)))? else { break };
+            let n = block.frames();
+            self.next = self.next.map(|p| p.saturating_add(n as u64));
+            // a block with another channel count is concealed as silence, as a whole decode does
+            let planar = if block.channels.len() == self.channels { block.channels } else { vec![vec![0.0; n]; self.channels] };
+            let take = n.min(len - have);
+            for (o, b) in out.iter_mut().zip(&planar) {
+                o.extend_from_slice(b.get(..take).unwrap_or_default());
+            }
+            have += take;
+            if take < n {
+                let rest = planar.into_iter().map(|b| b.get(take..).unwrap_or_default().to_vec()).collect();
+                self.carry = Some((from.saturating_add(len as u64), rest));
+            }
+        }
+        // a stream that ends early reads as silence to its declared length
+        for o in out.iter_mut() {
+            o.resize(len, 0.0);
+        }
+        Ok(out)
+    }
+
+    /// Source frames `[first, end)`, planar.
+    fn span(&mut self, first: usize, end: usize) -> Result<Vec<Vec<f32>>> {
+        let mut out = vec![Vec::with_capacity(end.saturating_sub(first)); self.channels];
+        let mut at = first as u64;
+        while at < end as u64 {
+            let k = at / STREAM_CHUNK;
+            let c = self.chunk(k)?;
+            let off = (at - k * STREAM_CHUNK) as usize;
+            let n = ((end as u64 - at) as usize).min(c.first().map_or(0, Vec::len).saturating_sub(off));
+            if n == 0 {
+                break;
+            }
+            for (o, ch) in out.iter_mut().zip(c.iter()) {
+                o.extend_from_slice(ch.get(off..off + n).unwrap_or_default());
+            }
+            at += n as u64;
+        }
+        Ok(out)
+    }
 }
 
 impl AudioFileSource {
     pub fn decode(name: &str, bytes: Arc<[u8]>) -> Result<Self> {
         Self::decode_with(name, bytes, SymphoniaDecoder::new)
+    }
+
+    /// Decoded frames (per channel) the source holds in memory now.
+    pub fn decoded_frames_held(&self) -> usize {
+        match &self.stream {
+            Some(s) => s.lock().unwrap_or_else(std::sync::PoisonError::into_inner).chunks.values().map(|c| c.first().map_or(0, Vec::len)).sum(),
+            None => self.samples.first().map_or(0, Vec::len),
+        }
+    }
+
+    /// Keep at most `n` decoded chunks (tests).
+    #[cfg(test)]
+    fn keep_chunks(&self, n: usize) {
+        if let Some(s) = &self.stream {
+            let mut s = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            s.keep = n;
+            s.trim();
+        }
+    }
+
+    /// An MP3 file as a stream, when its decoder knows its length up front (every frame's header
+    /// is read when it opens; nothing is decoded but the first chunk, which checks that it
+    /// decodes). `None` leaves it to the whole-file decode.
+    fn mp3_stream(name: &str, ext: &str, bytes: &Arc<[u8]>) -> Option<Result<Self>> {
+        let dec = craft_audio::Decoder::open(bytes.clone(), Some("mp3"), &craft_audio::DecodeOptions::default()).ok()?;
+        if !dec.length_known() || dec.info().frames == 0 {
+            return None;
+        }
+        let ai = dec.info().clone();
+        let mut st = Mp3Stream {
+            dec,
+            name: name.to_string(),
+            channels: usize::from(ai.channels).max(1),
+            frames: ai.frames,
+            next: Some(0),
+            carry: None,
+            chunks: HashMap::new(),
+            order: Default::default(),
+            keep: STREAM_CHUNKS_KEPT,
+        };
+        // the decoded channel count is the one that counts (as for a whole decode)
+        let first = match guard_audio(&format!("decoding {name}"), || {
+            let block = st.dec.next_block().map_err(|e| CodecError::Decode(format!("{name}: {e}")))?;
+            Ok(block)
+        }) {
+            Ok(Some(b)) if !b.channels.is_empty() => b,
+            Ok(_) => return Some(Err(CodecError::Decode(format!("{name}: no audio decoded")))),
+            Err(e) => return Some(Err(e)),
+        };
+        st.channels = first.channels.len();
+        // The tag's length can be longer than what decodes (padding shorter than the decoder's own
+        // delay): count the true end, decoding only the last chunk's worth, as a whole decode ends.
+        let end = guard_audio(&format!("decoding {name}"), || {
+            let mut at = st.dec.seek(ai.frames.saturating_sub(STREAM_CHUNK)).map_err(|e| CodecError::Decode(format!("{name}: {e}")))?;
+            while let Some(b) = st.dec.next_block().map_err(|e| CodecError::Decode(format!("{name}: {e}")))? {
+                at = at.saturating_add(b.frames() as u64);
+            }
+            Ok(at)
+        });
+        match end {
+            Ok(0) => return Some(Err(CodecError::Decode(format!("{name}: no audio decoded")))),
+            Ok(end) => st.frames = end,
+            Err(e) => return Some(Err(e)),
+        }
+        st.next = None;
+        if let Err(e) = st.chunk(0) {
+            return Some(Err(e));
+        }
+        let rate = ai.sample_rate;
+        let info = MediaInfo {
+            name: name.to_string(),
+            kind: MediaKind::AudioOnly,
+            duration: Tick::from_units(i64::try_from(st.frames).unwrap_or(i64::MAX), rate as i64),
+            video: None,
+            audio_streams: vec![AudioStreamInfo {
+                sample_rate: rate,
+                channels: st.channels as u32,
+                codec: ai.codec.name().to_uppercase(),
+                bits_per_sample: None,
+            }],
+            container: ext.to_uppercase(),
+            start_timecode: None,
+            file_size: Some(bytes.len() as u64),
+        };
+        Some(Ok(Self { info, rate, samples: Vec::new(), stream: Some(std::sync::Mutex::new(st)) }))
     }
 
     fn decode_with(name: &str, bytes: Arc<[u8]>, make_decoder: impl FnOnce(&CodecParameters) -> Result<SymphoniaDecoder>) -> Result<Self> {
@@ -551,6 +787,11 @@ impl AudioFileSource {
 
     fn decode_inner(name: &str, bytes: Arc<[u8]>, make_decoder: impl FnOnce(&CodecParameters) -> Result<SymphoniaDecoder>) -> Result<Self> {
         let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+        if ext == "mp3"
+            && let Some(streamed) = Self::mp3_stream(name, &ext, &bytes)
+        {
+            return streamed;
+        }
         if ext == "mp3" {
             let (audio, decoded) = craft_audio::decode(&bytes, Some("mp3")).map_err(|e| match e {
                 craft_audio::AudioError::Unsupported(message) | craft_audio::AudioError::TooLarge(message) => {
@@ -579,7 +820,7 @@ impl AudioFileSource {
                 start_timecode: None,
                 file_size: Some(bytes.len() as u64),
             };
-            return Ok(Self { info, rate, samples });
+            return Ok(Self { info, rate, samples, stream: None });
         }
         if ext == "mp2"
             && let Some((layer, rate, samples)) = decode_mpeg_layer12(&bytes)
@@ -595,7 +836,7 @@ impl AudioFileSource {
                 start_timecode: None,
                 file_size: Some(bytes.len() as u64),
             };
-            return Ok(Self { info, rate, samples });
+            return Ok(Self { info, rate, samples, stream: None });
         }
         if ext == "aac" {
             let (rate, samples) = decode_adts(&bytes)?.ok_or_else(|| CodecError::Decode(format!("{name}: no ADTS AAC frames")))?;
@@ -610,7 +851,7 @@ impl AudioFileSource {
                 start_timecode: None,
                 file_size: Some(bytes.len() as u64),
             };
-            return Ok(Self { info, rate, samples });
+            return Ok(Self { info, rate, samples, stream: None });
         }
         let mss = MediaSourceStream::new(Box::new(std::io::Cursor::new(bytes.clone())), Default::default());
         let mut hint = Hint::new();
@@ -660,7 +901,7 @@ impl AudioFileSource {
             start_timecode: None,
             file_size: Some(bytes.len() as u64),
         };
-        Ok(Self { info, rate, samples })
+        Ok(Self { info, rate, samples, stream: None })
     }
 }
 
@@ -828,7 +1069,16 @@ impl MediaSource for AudioFileSource {
         Err(MediaError::NoStream("video"))
     }
     fn audio(&self, start: i64, frames: usize, sample_rate: u32) -> std::result::Result<AudioBuffer, MediaError> {
-        read_resampled(&self.samples, self.rate, start, frames, sample_rate)
+        let Some(stream) = &self.stream else { return read_resampled(&self.samples, self.rate, start, frames, sample_rate) };
+        if sample_rate == 0 {
+            return Err(MediaError::Decode("audio sample rate must be nonzero".into()));
+        }
+        filmcraft_media::validate_audio_buffer_shape(self.info.audio_streams.first().map_or(1, |a| a.channels as usize), frames)?;
+        let mut st = stream.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let total = usize::try_from(st.frames).unwrap_or(usize::MAX);
+        let (first, end) = resample_span(total, self.rate, start, frames, sample_rate);
+        let window = st.span(first, end).map_err(MediaError::from)?;
+        read_resampled_window(&window, first, total, self.rate, start, frames, sample_rate)
     }
 }
 
@@ -1222,8 +1472,10 @@ mod gapless_tests {
         assert_eq!(src.info.audio_streams[0].sample_rate, 44_100);
         assert_eq!(src.info.audio_streams[0].channels, 1);
         assert_eq!(src.info.audio_streams[0].codec, "MP3");
-        assert_eq!(src.samples[0].len(), AUDIO_FRAMES * 1152 - (576 + 529));
-        assert!(src.samples[0].iter().all(|sample| sample.abs() < 1e-6));
+        let frames = AUDIO_FRAMES * 1152 - (576 + 529);
+        assert_eq!(src.info.duration, Tick::from_units(frames as i64, 44_100));
+        let read = src.audio(0, frames, 44_100).unwrap();
+        assert!(read.channels[0].iter().all(|sample| sample.abs() < 1e-6));
     }
 }
 
@@ -1283,5 +1535,80 @@ mod packet_cache_tests {
         }
         assert_eq!(order.len(), MAX_PACKET_CACHE_ENTRIES);
         assert_eq!(packets.len(), MAX_PACKET_CACHE_ENTRIES);
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    /// 40 s of 44.1 kHz stereo music-like sound (a tone and noise), as an MP3 with its gapless tag.
+    fn mp3() -> (Arc<[u8]>, Vec<Vec<f32>>, u32) {
+        let rate = 44_100u32;
+        let n = rate as usize * 40;
+        let mut seed = 0x9E37_79B9u32;
+        let mut noise = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed as f32 / u32::MAX as f32 - 0.5) * 0.1
+        };
+        let l: Vec<f32> = (0..n).map(|i| (i as f32 * 0.0625).sin() * 0.4 + noise()).collect();
+        let r: Vec<f32> = (0..n).map(|i| (i as f32 * 0.031).sin() * 0.3 + noise()).collect();
+        let buf = craft_audio::AudioBuffer { sample_rate: rate, channels: vec![l, r] };
+        let bytes = craft_audio::encode(&buf, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Mp3).with_bitrate(192_000)).unwrap();
+        let bytes: Arc<[u8]> = bytes.into();
+        let (_, whole) = craft_audio::decode(&bytes, Some("mp3")).unwrap();
+        (bytes, whole.channels, rate)
+    }
+
+    /// An MP3 used to be decoded whole when it opened: a stall on first play and 200 MB held for
+    /// a 10-minute track. It now opens with one chunk decoded, reads any stretch in any order with
+    /// exactly the samples of the whole decode (gapless trim included), and keeps a bounded cache.
+    #[test]
+    fn mp3_streams_in_chunks_with_the_whole_decodes_samples() {
+        let (bytes, whole, rate) = mp3();
+        let total = whole[0].len();
+        let src = AudioFileSource::decode("music.mp3", bytes).unwrap();
+        assert!(src.decoded_frames_held() <= STREAM_CHUNK as usize, "opening decodes one chunk, not {}", src.decoded_frames_held());
+        assert_eq!(src.info().duration, Tick::from_units(total as i64, rate as i64));
+        assert_eq!(src.info().audio_streams[0].channels, 2);
+        let k = STREAM_CHUNK as i64;
+        let reads = [(0i64, 4096usize), (1_000_000, 70_000), (k - 6, 20), (300_000, 1), (total as i64 - 1000, 5000), (2 * k - 2, 140_000), (-50, 100), (5, 3)];
+        for (start, len) in reads {
+            for out_rate in [rate, 48_000] {
+                let got = src.audio(start, len, out_rate).unwrap();
+                let want = read_resampled(&whole, rate, start, len, out_rate).unwrap();
+                assert!(got.channels == want.channels, "samples {start}..+{len} at {out_rate} Hz differ from the whole decode");
+            }
+        }
+        // playing it through holds at most the cache (shrunk here to 3 chunks of the 27), and
+        // stretches evicted and decoded again are still the same samples
+        src.keep_chunks(3);
+        for pass in 0..2 {
+            let mut at = if pass == 0 { 0i64 } else { total as i64 - 4410 };
+            while (0..total as i64).contains(&at) {
+                let got = src.audio(at, 4410, rate).unwrap();
+                let want = read_resampled(&whole, rate, at, 4410, rate).unwrap();
+                assert!(got.channels == want.channels, "pass {pass}: read at {at}");
+                assert!(src.decoded_frames_held() <= 3 * STREAM_CHUNK as usize);
+                at += if pass == 0 { 4410 } else { -44_100 };
+            }
+        }
+        assert!(src.decoded_frames_held() < total, "a played-through file is not all held");
+    }
+
+    #[test]
+    fn windowed_resampling_matches_whole_resampling() {
+        let src: Vec<Vec<f32>> = vec![(0..1000).map(|i| (i as f32 * 0.37).sin()).collect()];
+        for (start, frames, from, to) in
+            [(0i64, 50usize, 44_100u32, 48_000u32), (900, 200, 48_000, 44_100), (-10, 30, 48_000, 48_000), (995, 10, 48_000, 48_000)]
+        {
+            let (first, end) = resample_span(1000, from, start, frames, to);
+            let window: Vec<Vec<f32>> = src.iter().map(|c| c[first..end].to_vec()).collect();
+            let a = read_resampled_window(&window, first, 1000, from, start, frames, to).unwrap();
+            let b = read_resampled(&src, from, start, frames, to).unwrap();
+            assert_eq!(a.channels, b.channels, "{start} {frames} {from}→{to}");
+        }
     }
 }
