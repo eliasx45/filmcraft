@@ -260,7 +260,7 @@ fn mix_item(project: &Project, item: &TrackItem, timing: &TrackItem, win: Window
     let gains = |t_tl: Tick, mt: Tick| -> Gains {
         let level = |auto: f64| live.vol.map(|o| o.at(t_tl, auto)).unwrap_or(auto);
         let v = match vol {
-            Some(e) => db_to_gain(level(e.f64_at("level", mt))),
+            Some(e) => db_to_gain(level(volume_level_db(e, mt))),
             None if live.vol.is_some() => db_to_gain(level(0.0)),
             None => 1.0,
         };
@@ -363,6 +363,36 @@ fn mix_item(project: &Project, item: &TrackItem, timing: &TrackItem, win: Window
         }
         blk = end;
     }
+}
+
+/// How clip Volume moves between two keyframes: linearly in amplitude^`VOLUME_CURVE_POWER`,
+/// between a straight line in dB (0) and in amplitude (1). Fitted to a Premiere Pro export (a
+/// music fade from −31.8 to −52.6 dB over 16.7 s in one of his edits, measured against its source):
+/// this curve matches it within 0.10 dB RMS (0.24 dB at worst), where a straight line in dB was
+/// up to 2.7 dB too quiet mid-fade.
+pub const VOLUME_CURVE_POWER: f64 = 0.44;
+
+/// The clip Volume level (dB) at media time `mt`, keyframes followed along Premiere's curve
+/// ([`VOLUME_CURVE_POWER`]): the keyframes' own interpolation (linear, eased, Bezier) gives how far
+/// along the segment the level is, the curve where it is. Hold segments and static levels are as
+/// stored.
+pub fn volume_level_db(e: &filmcraft_project::EffectInstance, mt: Tick) -> f64 {
+    let db = e.f64_at("level", mt);
+    let Some(keys) = e.param("level").map(|p| &p.keyframes).filter(|k| k.len() > 1) else { return db };
+    let i = keys.partition_point(|k| k.time <= mt);
+    let (Some(a), Some(b)) = (i.checked_sub(1).and_then(|j| keys.get(j)), keys.get(i)) else { return db };
+    if a.interp == filmcraft_project::Interpolation::Hold {
+        return db;
+    }
+    let (Some(d0), Some(d1)) = (a.value.as_f64(), b.value.as_f64()) else { return db };
+    if !(d0.is_finite() && d1.is_finite() && db.is_finite()) || (d1 - d0).abs() < 1e-9 {
+        return db;
+    }
+    let u = ((db - d0) / (d1 - d0)).clamp(0.0, 1.0);
+    let p = VOLUME_CURVE_POWER;
+    let (x0, x1) = (10f64.powf(p * d0 / 20.0), 10f64.powf(p * d1 / 20.0));
+    let x = x0 + (x1 - x0) * u;
+    if x > 0.0 { 20.0 / p * x.log10() } else { f64::NEG_INFINITY }
 }
 
 /// Samples between the points where clip gains are evaluated exactly (besides keyframes).

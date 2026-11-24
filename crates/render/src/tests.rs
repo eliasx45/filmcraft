@@ -376,19 +376,21 @@ fn volume_gain_db(keys: &[(i64, f64, filmcraft_project::Interpolation)], start: 
 fn volume_keyframe_ramps_are_sample_accurate() {
     use filmcraft_project::Interpolation::{Hold, Linear};
     // 23.976 fps: frame 2 starts on sample 4004 and frame 3 on 6006, off the 64-sample grid. A
-    // one-frame ride down by 12 dB must start and end on those samples and be a straight line in
-    // dB, not a staircase that starts up to 63 samples late (rides and ducking).
+    // one-frame ride down by 12 dB must start and end on those samples and follow the volume
+    // curve smoothly, not a staircase that starts up to 63 samples late (rides and ducking).
     let start = 3_000;
     let g = volume_gain_db(&[(4_004, 0.0, Linear), (6_006, -12.0, Linear)], start, 4_000);
     let mut worst = 0.0f64;
+    let p = audio::VOLUME_CURVE_POWER;
     for (i, v) in g.iter().enumerate() {
         let s = start + i as i64;
-        let expect = -12.0 * ((s - 4_004) as f64 / 2_002.0).clamp(0.0, 1.0);
+        let u = ((s - 4_004) as f64 / 2_002.0).clamp(0.0, 1.0);
+        let expect = 20.0 / p * (1.0 + (10f64.powf(p * -12.0 / 20.0) - 1.0) * u).log10();
         if let Some(v) = v {
             worst = worst.max((v - expect).abs());
         }
     }
-    assert!(worst < 0.01, "the ramp is up to {worst} dB off the keyframe line");
+    assert!(worst < 0.01, "the ramp is up to {worst} dB off the volume curve");
     // a Hold keyframe steps on its own sample, wherever it sits on the grid
     let g = volume_gain_db(&[(4_004, 0.0, Hold), (5_000, -20.0, Hold)], start, 4_000);
     for (i, v) in g.iter().enumerate() {
@@ -407,6 +409,21 @@ fn volume_keyframe_ramps_are_sample_accurate() {
     let mut parts = mix(&keyed, seq, &map, 3_000, 1_037);
     parts.extend(mix(&keyed, seq, &map, 4_037, 2_963));
     assert_eq!(whole, parts);
+}
+
+#[test]
+fn volume_fades_follow_premieres_curve() {
+    // A music fade in one of his edits, −31.8 to −52.6 dB over 16.66 s, measured in Premiere Pro's
+    // own export against the music file. A straight line in dB was 2.5 dB too quiet mid-fade.
+    // (the curve depends only on how far along the fade is: here it is squeezed onto the 4 s tone)
+    let len = 3 * 48_000 + 24_000;
+    let premiere = [(0.2188, -34.80), (0.3989, -37.75), (0.5190, -40.18), (0.6391, -42.42), (0.7592, -45.20), (0.9394, -50.55)];
+    for (u, measured) in premiere {
+        let at = (u * len as f64) as i64;
+        let g = volume_gain_db(&[(0, -31.8, filmcraft_project::Interpolation::Linear), (len, -52.6, filmcraft_project::Interpolation::Linear)], at, 64);
+        let got = g.iter().flatten().copied().sum::<f64>() / g.iter().flatten().count().max(1) as f64;
+        assert!((got - measured).abs() < 0.4, "{:.0} % into the fade: {got:.2} dB, Premiere {measured} dB", u * 100.0);
+    }
 }
 
 /// The first channel of a source's sound, as a mono file.
