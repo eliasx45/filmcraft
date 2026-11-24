@@ -2540,23 +2540,51 @@ fn build() -> Vec<CommandSpec> {
             }
         ),
         // Each clip flips on its own, as in Premiere (#484): with one enabled and one disabled clip
-        // selected, Enable swaps them rather than first making both the same.
-        cmd!("clip.enable", "Enable", ["Clip"], Some("Shift+E"), r#"{"clips":[id]?}"#, has_selection, |s, p| {
-            // An Alt selection is already exact (#3031); explicit targets keep the linked behavior.
-            let mut sel = if p.get("clips").is_some() || p.get("clip").is_some() { with_links(s, &clips_p(s, p)) } else { s.state.selection.clone() };
-            // a clip named twice must still flip once
-            sel.sort();
-            sel.dedup();
-            s.edit_sequence("Enable", |q, _, _| {
-                for c in &sel {
-                    if let Some((_, i)) = q.find_item_mut(*c) {
-                        i.enabled = !i.enabled;
+        // selected, Enable swaps them rather than first making both the same. `enabled` sets the
+        // state instead of flipping it, so a script that disables clips can run twice, and
+        // `linked: false` leaves named clips' linked partners alone (switching off a camera's
+        // sound while its picture plays); the reply lists the clips that changed.
+        cmd!(
+            "clip.enable",
+            "Enable",
+            ["Clip"],
+            Some("Shift+E"),
+            r#"{"clips":[id]?,"enabled":bool? (set this state; left out: each clip flips),"linked":bool? (false: not the named clips' linked partners)}"#,
+            has_selection,
+            |s, p| {
+                let set = match p.get("enabled") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Bool(b)) => Some(*b),
+                    Some(_) => return Err(bad("clip.enable", "`enabled` must be true or false")),
+                };
+                // An Alt selection is already exact (#3031); explicit targets keep the linked behavior
+                // unless the call says `linked: false`.
+                let named = p.get("clips").is_some() || p.get("clip").is_some();
+                let mut sel = match (named, bool_p(p, "linked")) {
+                    (true, Some(false)) => clips_p(s, p),
+                    (true, _) => with_links(s, &clips_p(s, p)),
+                    (false, _) => s.state.selection.clone(),
+                };
+                // a clip named twice must still flip once
+                sel.sort();
+                sel.dedup();
+                let label = if set == Some(false) { "Disable" } else { "Enable" };
+                let changed = s.edit_sequence(label, |q, _, _| {
+                    let mut changed = Vec::new();
+                    for c in &sel {
+                        if let Some((_, i)) = q.find_item_mut(*c) {
+                            let now = set.unwrap_or(!i.enabled);
+                            if i.enabled != now {
+                                i.enabled = now;
+                                changed.push(json!({"clip": c.0, "enabled": now}));
+                            }
+                        }
                     }
-                }
-                Ok(())
-            })?;
-            Ok(Value::Null)
-        }),
+                    Ok(changed)
+                })?;
+                Ok(json!({"clips": changed}))
+            }
+        ),
         cmd!("clip.link", "Link", ["Clip"], Some("Cmd+L"), r#"{"clips":[id]?}"#, has_selection, |s, p| {
             let sel = clips_p(s, p);
             // Unlink when any selected clip is linked, as the Timeline's context menu says (#1103)
@@ -3853,17 +3881,17 @@ fn build() -> Vec<CommandSpec> {
                 if bool_p(p, "begin").unwrap_or(false) {
                     s.history.merge_key = None;
                 }
-                let (keyframes, value) = s.edit_sequence_as("Change Effect Parameter", merge.as_deref(), |q, _, _| {
+                let (keyframes, value, pid) = s.edit_sequence_as("Change Effect Parameter", merge.as_deref(), |q, _, _| {
                     let (_, it) = q.find_item_mut(c).ok_or(filmcraft_edit::EditError::NoItem(c))?;
                     let mt = it.effect_time_at(at.unwrap_or_else(|| ph.clamp(it.start, (it.end() - Tick(1)).max(it.start))));
-                    let e = match &eff {
-                        Value::Number(n) => it.effects.get_mut(n.as_u64().unwrap_or(0) as usize),
-                        Value::String(sid) => it.effects.iter_mut().find(|e| &e.effect == sid),
-                        _ => None,
-                    }
-                    .ok_or_else(|| bad("effects.setParam", "no such effect on clip"))?;
+                    // an index, an id or the name Effect Controls shows; a miss lists the clip's effects
+                    let idx = crate::effect_refs::effect_index(it, &eff).map_err(|m| bad("effects.setParam", m))?;
+                    let e = it.effects.get_mut(idx).ok_or_else(|| bad("effects.setParam", "no such effect on clip"))?;
+                    let on_mask = !pq.get("mask").is_none_or(Value::is_null);
+                    // an id or the shown name (`Scale Height`); a miss lists the effect's parameters
+                    let pid = if on_mask { pid.clone() } else { crate::effect_refs::param_id(e, &pid).map_err(|m| bad("effects.setParam", m))? };
                     // the parameter's definition (a mask's own parameters have none)
-                    let def = if pq.get("mask").is_none_or(Value::is_null) { e.def().and_then(|d| d.param(&pid)) } else { None };
+                    let def = if on_mask { None } else { e.def().and_then(|d| d.param(&pid)) };
                     // a choice takes its option name as well as its index, as transition parameters do
                     let val = match (def.map(|d| &d.kind), &val) {
                         (Some(filmcraft_project::ParamKind::Choice(opts)), Value::String(name)) => {
@@ -3878,7 +3906,7 @@ fn build() -> Vec<CommandSpec> {
                     if keyframe && def.is_some_and(|d| !d.animatable) {
                         return Err(bad("effects.setParam", format!("`{pid}` cannot be animated")));
                     }
-                    if eff == json!("opacity") || eff == json!("motion") {
+                    if eff.is_string() && (e.effect == "opacity" || e.effect == "motion") {
                         e.enabled = true;
                     }
                     // instances saved before a parameter existed get it from the definition
@@ -3923,7 +3951,7 @@ fn build() -> Vec<CommandSpec> {
                             }
                         }
                     }
-                    Ok((keyframes, accepted_value))
+                    Ok((keyframes, accepted_value, pid))
                 })?;
                 // 0 keyframes: the value is static (`time` was not used)
                 Ok(json!({"keyframes": keyframes, "param": pid, "value": value}))
@@ -3937,12 +3965,13 @@ fn build() -> Vec<CommandSpec> {
             s.edit_sequence("Toggle Animation", |q, _, _| {
                 let (_, it) = q.find_item_mut(c).ok_or(filmcraft_edit::EditError::NoItem(c))?;
                 let mt = it.effect_time_at(ph.clamp(it.start, (it.end() - Tick(1)).max(it.start)));
-                let e = match &eff {
-                    Value::Number(n) => it.effects.get_mut(n.as_u64().unwrap_or(0) as usize),
-                    Value::String(sid) => it.effects.iter_mut().find(|e| &e.effect == sid),
-                    _ => None,
-                }
-                .ok_or_else(|| bad("effects.toggleAnimation", "no such effect"))?;
+                let idx = crate::effect_refs::effect_index(it, &eff).map_err(|m| bad("effects.toggleAnimation", m))?;
+                let e = it.effects.get_mut(idx).ok_or_else(|| bad("effects.toggleAnimation", "no such effect"))?;
+                let pid = if p.get("mask").is_none_or(Value::is_null) {
+                    crate::effect_refs::param_id(e, &pid).map_err(|m| bad("effects.toggleAnimation", m))?
+                } else {
+                    pid.clone()
+                };
                 // a parameter an older instance lacks (added to the effect later) starts from its
                 // default, as the UI shows it, without touching an existing one
                 if p.get("mask").is_none_or(Value::is_null)
@@ -3994,12 +4023,9 @@ fn build() -> Vec<CommandSpec> {
             s.edit_sequence("Reset Parameter", |q, _, _| {
                 let (_, it) = q.find_item_mut(c).ok_or(filmcraft_edit::EditError::NoItem(c))?;
                 let mt = it.effect_time_at(ph.clamp(it.start, (it.end() - Tick(1)).max(it.start)));
-                let e = match &eff {
-                    Value::Number(n) => it.effects.get_mut(n.as_u64().unwrap_or(0) as usize),
-                    Value::String(sid) => it.effects.iter_mut().find(|e| &e.effect == sid),
-                    _ => None,
-                }
-                .ok_or_else(|| bad("effects.resetParam", "no such effect on clip"))?;
+                let idx = crate::effect_refs::effect_index(it, &eff).map_err(|m| bad("effects.resetParam", m))?;
+                let e = it.effects.get_mut(idx).ok_or_else(|| bad("effects.resetParam", "no such effect on clip"))?;
+                let pid = crate::effect_refs::param_id(e, &pid).map_err(|m| bad("effects.resetParam", m))?;
                 if !reset_params(e, Some(&pid), frame, source, mt) {
                     return Err(bad("effects.resetParam", format!("no param `{pid}`")));
                 }
@@ -4265,6 +4291,7 @@ fn build() -> Vec<CommandSpec> {
     v.extend(crate::keyboard::commands());
     // Ease In / Ease Out / Easy Ease on the given (in the UI: the selected) keyframes
     v.extend(crate::keyframe_move::commands());
+    v.extend(crate::effects_inspect::commands());
     v.extend(crate::project_panel::commands());
     v.extend(crate::media_browser::commands());
     v.extend(crate::paste_media::commands());
@@ -4304,17 +4331,31 @@ fn reset_params(e: &mut filmcraft_project::EffectInstance, only: Option<&str>, f
     any
 }
 
-/// The `interpolation` parameter; a missing or unknown name is linear.
-pub(crate) fn interpolation_p(p: &Value) -> filmcraft_project::Interpolation {
-    match str_p(p, "interpolation").unwrap_or("linear").to_ascii_lowercase().as_str() {
-        "bezier" => filmcraft_project::Interpolation::Bezier,
-        "autobezier" => filmcraft_project::Interpolation::AutoBezier,
-        "continuousbezier" => filmcraft_project::Interpolation::ContinuousBezier,
-        "hold" => filmcraft_project::Interpolation::Hold,
-        "easein" => filmcraft_project::Interpolation::EaseIn,
-        "easeout" => filmcraft_project::Interpolation::EaseOut,
-        _ => filmcraft_project::Interpolation::Linear,
-    }
+/// The `interpolation` parameter (missing: linear). An unknown name is an error, not linear: an
+/// agent asking for `"easyEase"` must not get straight ramps reported as success.
+pub(crate) fn interpolation_p(p: &Value, cmd: &str) -> Result<filmcraft_project::Interpolation> {
+    use filmcraft_project::Interpolation as I;
+    let Some(v) = p.get("interpolation").filter(|v| !v.is_null()) else { return Ok(I::Linear) };
+    let name = v.as_str().unwrap_or_default();
+    // `easeIn`, `Ease In`, `ease_in` and `EASE-IN` all name the same mode
+    let key: String = name.chars().filter(|c| !matches!(c, ' ' | '_' | '-')).collect::<String>().to_ascii_lowercase();
+    Ok(match key.as_str() {
+        "linear" => I::Linear,
+        "bezier" => I::Bezier,
+        "autobezier" => I::AutoBezier,
+        "continuousbezier" => I::ContinuousBezier,
+        "hold" => I::Hold,
+        "easein" => I::EaseIn,
+        "easeout" => I::EaseOut,
+        _ => {
+            return Err(bad(
+                cmd,
+                format!(
+                    "unknown interpolation {v}: use linear, bezier, autoBezier, continuousBezier, hold, easeIn or easeOut (Easy Ease on both sides is the keyframes.easyEase command)"
+                ),
+            ));
+        }
+    })
 }
 
 /// `effects.addKeyframe` / `deleteKeyframe` / `moveKeyframe` / `setKeyframe` / `setKeyframeInterpolation`.
@@ -4330,7 +4371,7 @@ fn keyframe_op(s: &mut Session, p: &Value, op: &str) -> Result<Value> {
     let playhead = s.playhead();
     let mtime = p.get("mediaTime").and_then(Value::as_i64).map(Tick);
     let to = p.get("to").and_then(Value::as_i64).map(Tick);
-    let interp = interpolation_p(p);
+    let interp = interpolation_p(p, "effects.setInterpolation")?;
     let label = match op {
         "add" => "Add Keyframe",
         "delete" => "Delete Keyframe",
@@ -4347,13 +4388,10 @@ fn keyframe_op(s: &mut Session, p: &Value, op: &str) -> Result<Value> {
         let mut reply = Value::Null;
         let (_, it) = q.find_item_mut(c).ok_or(filmcraft_edit::EditError::NoItem(c))?;
         let mt_now = it.effect_time_at(at.unwrap_or_else(|| playhead.clamp(it.start, (it.end() - Tick(1)).max(it.start))));
-        let e = match &eff {
-            Value::Number(n) => it.effects.get_mut(n.as_u64().unwrap_or(0) as usize),
-            Value::String(sid) => it.effects.iter_mut().find(|e| &e.effect == sid),
-            _ => None,
-        }
-        .ok_or_else(|| bad("keyframe", "no such effect"))?;
-        let prm = crate::masks::target_param(e, p, &pid).ok_or_else(|| bad("keyframe", "no such param"))?;
+        let idx = crate::effect_refs::effect_index(it, &eff).map_err(|m| bad("keyframe", m))?;
+        let e = it.effects.get_mut(idx).ok_or_else(|| bad("keyframe", "no such effect"))?;
+        let pid = if p.get("mask").is_none_or(Value::is_null) { crate::effect_refs::param_id(e, &pid).map_err(|m| bad("keyframe", m))? } else { pid.clone() };
+        let prm = crate::masks::target_param(e, p, &pid).ok_or_else(|| bad("keyframe", format!("no param `{pid}`")))?;
         match op {
             "add" => {
                 // toggle: remove if a keyframe sits at the playhead, else add
@@ -4512,7 +4550,7 @@ pub(crate) fn json_to_param(template: &ParamValue, v: &Value) -> Option<ParamVal
 }
 
 /// Encode the accepted parameter value in the JSON shape returned to command callers.
-fn param_value_to_json(value: &ParamValue) -> Value {
+pub(crate) fn param_value_to_json(value: &ParamValue) -> Value {
     match value {
         ParamValue::Float(value) => json!(value),
         ParamValue::Vec2(value) => json!([value.x, value.y]),

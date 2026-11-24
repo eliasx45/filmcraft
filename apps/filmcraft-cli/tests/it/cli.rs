@@ -24,7 +24,61 @@ fn help_and_usage_errors() {
     assert_eq!(cli(&["exec", "file.newBin", "notkv"]).status.code(), Some(2));
     // Invalid --bridge is a usage error (exit 2) for both exec and mcp (#921).
     assert_eq!(cli(&["--bridge", "0.0.0.0:9876", "exec", "inspect.project"]).status.code(), Some(2));
-    assert_eq!(cli(&["mcp", "--bridge", "0.0.0.0:9876"]).status.code(), Some(2));
+    let tmp = std::env::temp_dir();
+    let tmp = tmp.to_str().unwrap();
+    assert_eq!(cli(&["mcp", "--bridge", "0.0.0.0:9876", "--automation-read-root", tmp, "--automation-write-root", tmp]).status.code(), Some(2));
+}
+
+/// An agent entry point does not start without the folders its file access is confined to
+/// (AGENTS.md rule 18), and refuses files outside them once it runs.
+#[test]
+fn mcp_needs_automation_roots_and_keeps_to_them() {
+    let dir = private_dir("fc-cli-roots");
+    let (media, out, other) = (dir.join("media"), dir.join("out"), dir.join("other"));
+    for d in [&media, &out, &other] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
+    for args in [vec!["mcp"], vec!["mcp", "--automation-read-root", &s(&media)], vec!["mcp", "--automation-write-root", &s(&out)]] {
+        let o = cli(&args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}");
+        assert!(String::from_utf8_lossy(&o.stderr).contains("--automation-read-root DIR and --automation-write-root DIR"), "{args:?}");
+    }
+    let o = cli(&["mcp", "--automation-read-root", &s(&dir.join("missing")), "--automation-write-root", &s(&out)]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("missing"));
+    // a running server: an export inside the write root works, a save outside it is refused
+    let mut child = crate::filmcraft_command()
+        .args(["mcp", "--demo", "--automation-read-root", &s(&media), "--automation-write-root", &s(&out)])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let call = |id: u64, cmd: &str, params: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "command_run", "arguments": {"id": cmd, "params": params}}});
+    let lines = [
+        json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        call(1, "file.saveAs", json!({"path": s(&other.join("p.fcproj"))})),
+        call(2, "file.saveAs", json!({"path": s(&out.join("p.fcproj"))})),
+        call(3, "file.import", json!({"paths": [s(&other.join("a.wav"))]})),
+    ];
+    for l in &lines {
+        writeln!(stdin, "{l}").unwrap();
+    }
+    drop(stdin);
+    let out_text = child.wait_with_output().unwrap().stdout;
+    let replies: Vec<Value> = String::from_utf8_lossy(&out_text).lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let reply = |id: u64| replies.iter().find(|r| r["id"] == id).cloned().unwrap_or_else(|| panic!("no reply {id}: {replies:?}"));
+    let text = |id: u64| reply(id)["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();
+    assert_eq!(reply(1)["result"]["isError"], true, "{}", reply(1));
+    assert!(text(1).contains("cannot write") && text(1).contains("write roots"), "{}", text(1));
+    assert!(!other.join("p.fcproj").exists());
+    assert_eq!(reply(2)["result"]["isError"], false, "{}", reply(2));
+    assert!(out.join("p.fcproj").exists());
+    assert!(text(3).contains("cannot read"), "{}", text(3));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -283,6 +337,58 @@ fn run_keep_going_reports_failures() {
     assert_eq!(lines.len(), 2);
     assert_eq!(lines[0]["ok"], false);
     assert_eq!(lines[1]["ok"], true);
+}
+
+/// A script cannot know the ids its commands will hand out: `"as"` names a line's result and a
+/// later `$name.path` uses it, so a whole edit (new sequence, adjustment layer, placed clip, an
+/// effect on it) runs as one file. An unknown reference fails its line instead of dropping the
+/// parameter.
+#[test]
+fn run_lines_use_ids_from_earlier_lines() {
+    let script = concat!(
+        "{\"id\":\"file.newSequence\",\"params\":{\"name\":\"Refs\",\"fps\":59.94}}\n",
+        "{\"id\":\"file.newAdjustmentLayer\",\"params\":{\"seconds\":10},\"as\":\"adj\"}\n",
+        "{\"id\":\"timeline.place\",\"params\":{\"item\":\"$adj.item\",\"track\":\"V2\",\"seconds\":1,\"duration\":{\"seconds\":2}},\"as\":\"zoom\"}\n",
+        "{\"id\":\"effects.apply\",\"params\":{\"clips\":[\"$zoom.clips.0\"],\"effect\":\"transform\"}}\n",
+        "{\"id\":\"effects.setParam\",\"params\":{\"clip\":\"$zoom.clips.0\",\"effect\":\"$_.applied.0.index\",\"param\":\"scale_height\",\"value\":113.49}}\n",
+        "{\"id\":\"file.newBin\",\"params\":{\"name\":\"$$14k\"}}\n",
+        "{\"id\":\"timeline.place\",\"params\":{\"item\":\"$music.items.0\",\"track\":\"A1\",\"seconds\":0}}\n",
+    );
+    let mut child = crate::filmcraft_command().args(["--keep-going", "run", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let lines: Vec<Value> = String::from_utf8_lossy(&out.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.len(), 7, "{lines:?}");
+    for l in &lines[..6] {
+        assert_eq!(l["ok"], true, "{l}");
+    }
+    assert_eq!(lines[4]["result"]["param"], "scale_height", "{}", lines[4]);
+    assert_eq!(lines[4]["result"]["value"], 113.49, "{}", lines[4]);
+    // the last line names a result no line kept: it fails and says how to fix it
+    assert_eq!(lines[6]["ok"], false);
+    assert!(lines[6]["error"].as_str().unwrap().contains("\"as\": \"music\""), "{}", lines[6]);
+    assert_eq!(out.status.code(), Some(1));
+}
+
+/// A script run in its edit folder imports `media/a.wav`; the saved project must find it again
+/// when it is opened from anywhere else (it used to keep the relative path and come back missing).
+#[test]
+fn relative_paths_in_commands_are_the_callers() {
+    let dir = private_dir("fc-cli-rel");
+    std::fs::create_dir_all(dir.join("media")).unwrap();
+    let wav = dir.join("media/a.wav");
+    assert!(cli(&["--demo", "export", wav.to_str().unwrap()]).status.success());
+    let out =
+        crate::filmcraft_command().current_dir(&dir).args(["--save-as", "edit.fcproj", "exec", "file.import", "paths=[\"media/a.wav\"]"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let proj = dir.join("edit.fcproj");
+    assert!(proj.exists(), "--save-as is relative to the caller too");
+    // opened from another folder, the item is still online and stored by its absolute path
+    let st = json_out(&cli(&["--project", proj.to_str().unwrap(), "exec", "media.status"]));
+    let item = st.as_array().unwrap().iter().find(|m| m["name"] == "a.wav").expect("the imported item");
+    assert_eq!(item["status"], "online", "{st}");
+    assert_eq!(item["path"].as_str().map(std::path::Path::new).map(|p| p.is_absolute()), Some(true), "{st}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

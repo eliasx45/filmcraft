@@ -604,6 +604,35 @@ pub fn make_offline(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"offline": files.iter().map(|f| f.0.0).collect::<Vec<_>>(), "deleted": deleted}))
 }
 
+/// `media.status {decode: true}`: decode a few samples of an online item, so an agent learns before
+/// exporting that a file opens but does not decode (the renderer draws such frames as nothing and
+/// the export still succeeds). Video: the first, middle and last frame; sound only: its start.
+/// `{ok: true, checked: n}` or `{ok: false, seconds, error}` at the first sample that fails.
+fn decode_check(s: &Session, id: ItemId) -> Value {
+    let Some(m) = s.project.item(id).and_then(|it| it.as_media()) else { return Value::Null };
+    let Some(src) = s.media.full_res_source(&s.project, id, &*s.services) else {
+        return json!({"ok": false, "seconds": 0.0, "error": "the file could not be opened"});
+    };
+    let info = src.info().clone();
+    if info.has_video() {
+        let last = (info.duration - info.frame_rate().sane().frame_duration()).max(Tick::ZERO);
+        let times = [Tick::ZERO, Tick(last.0 / 2), last];
+        for t in times {
+            if let Err(e) = src.video_frame(filmcraft_media::FrameRequest::full(t)) {
+                return json!({"ok": false, "seconds": t.seconds(), "error": e.to_string()});
+            }
+        }
+        return json!({"ok": true, "checked": times.len()});
+    }
+    if info.has_audio() || m.info.has_audio() {
+        return match src.audio(0, 4800, 48_000) {
+            Ok(_) => json!({"ok": true, "checked": 1}),
+            Err(e) => json!({"ok": false, "seconds": 0.0, "error": e.to_string()}),
+        };
+    }
+    json!({"ok": true, "checked": 0})
+}
+
 fn status_json(s: &Session, id: ItemId) -> Option<Value> {
     let it = s.project.item(id)?;
     let m = it.as_media()?;
@@ -655,14 +684,25 @@ pub fn commands() -> Vec<CommandSpec> {
             label: "Media Status",
             menu: &[],
             shortcut: None,
-            params: r#"{"item":id?}"#,
+            params: r#"{"item":id?,"decode":bool? (also decode the first, middle and last frame / sound of each online item and report `decode`)}"#,
             enabled: always,
             run: |s, p| {
                 let ids: Vec<ItemId> = match u64_p(p, "item") {
                     Some(i) => vec![ItemId(i)],
                     None => s.project.items.values().filter(|i| i.as_media().is_some()).map(|i| i.id).collect(),
                 };
-                Ok(Value::Array(ids.into_iter().filter_map(|i| status_json(s, i)).collect()))
+                let decode = p.get("decode").and_then(Value::as_bool).unwrap_or(false);
+                Ok(Value::Array(
+                    ids.into_iter()
+                        .filter_map(|i| {
+                            let mut v = status_json(s, i)?;
+                            if decode && v["status"] == "online" {
+                                v["decode"] = decode_check(s, i);
+                            }
+                            Some(v)
+                        })
+                        .collect(),
+                ))
             },
             journal: false,
             named: crate::commands::NamedKeys::NONE,

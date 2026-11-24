@@ -33,6 +33,7 @@ macro_rules! out {
 mod args;
 mod probe;
 mod project_lock;
+mod script_refs;
 
 use args::{Args, parse_value};
 use filmcraft_automation::BridgeClient;
@@ -72,7 +73,9 @@ SUBCOMMANDS
   exec <id> '<json params>'     same, params as one JSON object
   run <script.jsonl | ->        run commands, one {\"id\",\"params\"} per line (# comments ok), in
                                 order: file.exportMedia waits for its file before the next line
-                                (and before exit) unless its params say \"wait\": false
+                                (and before exit) unless its params say \"wait\": false.
+                                \"as\": \"name\" keeps a line's result; a later param \"$name.items.0\"
+                                is replaced by that value ($_ = the last result, $$ = a literal $)
   commands [filter] [--json]    list commands (id, label, shortcut, params)
   describe <id>                 one command as JSON (menu, shortcut, params, enabled now)
   inspect [project|sequence]    project tree or active sequence as JSON (default: both)
@@ -98,7 +101,11 @@ SUBCOMMANDS
                                 media info as JSON, with MXF / Ogg / BWF details; with
                                 --image-sequence <media> is the first numbered still of a sequence
   bench-decode <media> [--frames N]
-  mcp                           MCP server on stdio (headless, or --bridge to the live app)
+  mcp --automation-read-root DIR --automation-write-root DIR
+                                MCP server on stdio (headless, or --bridge to the live app). The
+                                agent reads files only under a read or write root and writes only
+                                under a write root (each repeatable, folders that exist); both are
+                                required. Commands that would read or write elsewhere are refused
   help                          this text
   --version                     print the version
 
@@ -193,6 +200,8 @@ impl Backend {
     }
 
     async fn exec(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
+        // relative file paths are the caller's working directory's, never stored as given
+        filmcraft_automation::paths::absolute_file_params(id, &mut params);
         match self {
             // this process exits after the command, so a background export would never be written:
             // long commands wait unless the caller says otherwise (#2342)
@@ -424,11 +433,28 @@ async fn cli_run(a: &Args) {
     let _lock = project_lock::for_save(a);
     let mut b = Backend::open(a);
     let mut failed = 0;
+    // results of earlier lines, for `"as"` names and `$name.path` references (script_refs)
+    let mut vars: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
     for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty() && !l.trim_start().starts_with('#')) {
         let v: Value = serde_json::from_str(line).unwrap_or_else(|e| usage(format!("line {}: {e}", n + 1)));
         let id = v["id"].as_str().unwrap_or_else(|| usage(format!("line {}: missing \"id\"", n + 1)));
-        match b.exec(id, v.get("params").cloned().unwrap_or(json!({}))).await {
-            Ok(r) => outln!("{}", json!({"line": n + 1, "id": id, "ok": true, "result": r})),
+        let name = match v.get("as") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if script_refs::is_name(s) && s != script_refs::LAST => Some(s.clone()),
+            Some(other) => usage(format!("line {}: \"as\" must be a name (letters, digits, _), not {other}", n + 1)),
+        };
+        let result = match script_refs::resolve(&v.get("params").cloned().unwrap_or(json!({})), &vars) {
+            Ok(params) => b.exec(id, params).await,
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok(r) => {
+                outln!("{}", json!({"line": n + 1, "id": id, "ok": true, "result": r}));
+                if let Some(name) = name {
+                    vars.insert(name, r.clone());
+                }
+                vars.insert(script_refs::LAST.to_string(), r);
+            }
             Err(e) => {
                 outln!("{}", json!({"line": n + 1, "id": id, "ok": false, "error": e}));
                 failed += 1;
@@ -562,16 +588,28 @@ async fn cli_render(a: &Args) {
 }
 
 async fn cli_mcp(a: &Args) {
-    if let Some(opt) = a.unknown_opt(&["--bridge", "--project", "--demo", "--data-dir"]) {
+    if let Some(opt) = a.unknown_opt(&["--bridge", "--project", "--demo", "--data-dir", "--automation-read-root", "--automation-write-root"]) {
         usage(format!("unknown mcp option `{opt}`"));
     }
+    // An agent entry point confines its file access (AGENTS.md rule 18): it does not start without
+    // the folders the agent may read and write.
+    let (read, write) = (a.opts_all("--automation-read-root"), a.opts_all("--automation-write-root"));
+    if read.is_empty() || write.is_empty() {
+        usage(
+            "mcp needs --automation-read-root DIR and --automation-write-root DIR (each repeatable): the folders the agent may read files \
+             from and write files to; everything else is refused",
+        );
+    }
+    let roots = |v: Vec<&str>| v.into_iter().map(|p| std::path::PathBuf::from(absolute(p))).collect::<Vec<_>>();
+    let confinement = filmcraft_automation::confine::Confinement::new(&roots(read), &roots(write)).unwrap_or_else(|e| usage(format!("mcp: {e}")));
     let server = match a.opt("--bridge") {
         Some(addr) => filmcraft_automation::FilmcraftMcp::bridge(addr).unwrap_or_else(|e| usage(e)),
         None => match Backend::open(a) {
             Backend::Local(s) => filmcraft_automation::FilmcraftMcp::headless(*s),
             Backend::Bridge(_) => usage("mcp: use --bridge ADDR to drive a running app"),
         },
-    };
+    }
+    .confined(confinement);
     if let Err(e) = server.serve_stdio().await {
         fail(format!("mcp: {e}"));
     }

@@ -14,9 +14,25 @@ FilmCraft from an agent. Part 2 covers developing FilmCraft as an agent.
 | Headless | `filmcraft-cli mcp --demo` or `--project p.fcproj` (neither = empty project) | an in-process engine session, no window |
 | Bridge | `filmcraft-cli mcp --bridge 127.0.0.1:9876` | the running desktop app started with `filmcraft --control 9876` |
 
-Headless mode also takes `--data-dir DIR` (user presets). Any other option is rejected (exit 2):
-there are no folder-confinement flags such as `--automation-read-root`, so the server can read
-and write wherever the user can.
+Both modes need **`--automation-read-root DIR`** and **`--automation-write-root DIR`** (each
+repeatable; the folders must exist) and refuse to start without them (exit 2), as AGENTS.md rule 18
+asks. The agent may read files only under a read root or a write root, and write files only under a
+write root. Every command it sends (`command_run`, each `command_batch` step, `media_import`, an
+`engine.execute` through `ui_control`) is checked before it runs, after relative paths were resolved:
+
+- the file parameters of the commands that read or write files must be inside the roots (symbolic
+  links resolved, no `..`), and so must any other absolute path in the parameters;
+- Save without `path` and starting the Export Queue are checked against where they would write;
+- exports, proxies, extracted audio and generated speech need their output path (`path`, `dir`,
+  `destination`) while confined, instead of writing to a default place;
+- `link.configure`, `file.reveal`, preview renders (`sequence.render*`) and deleting files
+  (`media.makeOffline {deleteFiles}`) are refused.
+
+A refused command is an error that names the path and the roots. Media that a project or
+interchange file opened inside the roots refers to is read where that file says, and FilmCraft's own
+data folder (`--data-dir`: presets, caches, recovery) is the app's. In bridge mode the input tools
+(`ui_click`, `ui_key`, `ui_type`, `ui_drag`) act as a user in the app's own dialogs and are not
+checked. Headless mode also takes `--data-dir DIR`. Any other option is rejected (exit 2).
 
 **Claude Code.** The repository's `.mcp.json` registers both servers (`filmcraft` = bridge,
 `filmcraft-headless` = demo). Both point at `target/release/filmcraft-cli`, so build it first:
@@ -31,12 +47,15 @@ claude                                           # approve the project MCP serve
 To register the server by hand, or for another MCP client, use the absolute binary path:
 
 ```sh
-claude mcp add filmcraft-headless -- /abs/path/filmcraft/target/release/filmcraft-cli mcp --demo
+claude mcp add filmcraft-headless -- /abs/path/filmcraft/target/release/filmcraft-cli mcp --demo \
+  --automation-read-root /abs/path/media --automation-write-root /abs/path/edit
 ```
 
 ```json
-{ "mcpServers": { "filmcraft": { "command": "/abs/path/filmcraft-cli", "args": ["mcp", "--bridge", "127.0.0.1:9876"] } } }
+{ "mcpServers": { "filmcraft": { "command": "/abs/path/filmcraft-cli", "args": ["mcp", "--bridge", "127.0.0.1:9876", "--automation-read-root", "/abs/path/media", "--automation-write-root", "/abs/path/edit"] } } }
 ```
+
+The repository's `.mcp.json` lets the agent read the checkout and write under `target/`.
 
 ### Effect parameter replies
 
@@ -48,11 +67,32 @@ edit reports the value written at the requested time, rather than the static fal
 For example, setting opacity `blend` to `"Screen"` returns
 `{"keyframes": 0, "param": "blend", "value": 8}`.
 
+`effect` is the effect's index on the clip, its id (`transform`) or the name Effect Controls shows
+(`Transform`); `param` is a parameter id (`scale_height`) or its shown name (`Scale Height`), in any
+case. The reply's `param` is always the id. When nothing matches, the error lists the clip's effects
+(`0 motion (Motion), 1 opacity (Opacity), 3 transform (Transform)`) or the effect's parameters, so
+the next call can be right. The keyframe commands, `effects.toggleAnimation` and
+`effects.resetParam` take the same names.
+
 `effects.addKeyframe` toggles: it returns `{"added": true, "mediaTime": t}` when it added a keyframe and
 `{"added": false, "mediaTime": t}` when it removed the one already there; `mediaTime` is where the keyframe
 is, to find it again. An explicit `time` keeps its place, outside the clip too, as in `effects.setParam`;
 only the playhead (when no `time` is given) is held to the clip's last tick. `effects.deleteKeyframe`
 returns `{"removed": true}` or `{"removed": false}` (no keyframe sat exactly at `mediaTime`).
+
+`effects.setInterpolation` takes `linear`, `bezier`, `autoBezier`, `continuousBezier`, `hold`,
+`easeIn` or `easeOut` (case, spaces, `_` and `-` ignored, so the menu's `Ease In` works too). Any
+other value is an error that lists them, not linear; Easy Ease on both sides of a key is the
+command `keyframes.easyEase`.
+
+`effects.inspect {clip}` reads a clip's effect stack back as plain JSON, so an agent can check what
+it wrote: `{clip, name, track, start, end, sourceIn, speed, reverse, enabled, effects: [{index,
+effect, name, enabled, masks, params: {id: {value, keyframes: [{mediaTime, time, value,
+interpolation, inInfluence, outInfluence}]}}}]}`. Values have the forms `effects.setParam` takes (a
+number, `[x, y]`, a bool, a choice index, `[r, g, b, a]`). `mediaTime` is the time the keyframe
+commands take; `time` is the sequence time it falls on (the `time` of `effects.setParam`), null
+while a frame hold freezes the clip. `sequence.inspect` still shows parameters as debug text with a
+keyframe count only.
 
 ### From an installed release
 
@@ -66,9 +106,9 @@ The release packages ship `filmcraft-cli` alongside the desktop app, so no build
 
 ```sh
 # Windows (PowerShell), default install folder
-claude mcp add filmcraft -- "$env:LOCALAPPDATA\Programs\ArtCraft\FilmCraft\filmcraft-cli.exe" mcp
+claude mcp add filmcraft -- "$env:LOCALAPPDATA\Programs\ArtCraft\FilmCraft\filmcraft-cli.exe" mcp --automation-read-root C:\Media --automation-write-root C:\Edit
 # Linux, or macOS with the CLI unzipped onto PATH
-claude mcp add filmcraft -- filmcraft-cli mcp
+claude mcp add filmcraft -- filmcraft-cli mcp --automation-read-root ~/Media --automation-write-root ~/Edit
 ```
 
 ### Tools
@@ -111,6 +151,9 @@ driven one app can drive the others.
 - **Strict arguments.** An unknown tool argument is a JSON-RPC `-32602` error that names it and the
   accepted ones (`unknown argument "filtr" for command_list; expected: enabled_only, filter`), not a
   silently ignored key. `command_run.params` goes to the command unchanged.
+  `params` (of `command_run`, of each `command_batch` step and of `ui_control`) is an object in
+  the schema. Some clients send a nested object JSON-encoded as a string: such a string is decoded.
+  Any other type is a `-32602` error naming what arrived, never a command run with its defaults.
 - **Errors.** A failing command is an `isError` result with the engine's message. A line that is not
   JSON gets a `-32700` parse error (id `null`) and the server keeps serving. A command that panics is
   reported as `internal error: …`, and the session stays usable.
@@ -218,6 +261,10 @@ Notes:
   that ends partway through a frame counts that frame.
 - `engine.execute` also runs UI-only commands (`tool.razor`, `playback.toggle`,
   `window.workspace.color`, `window.panel.<name>`).
+- `clip.enable` flips each clip it acts on. With `enabled: true|false` it sets that state instead
+  (a script that disables clips can run twice), and with `linked: false` it leaves the named
+  clips' linked partners alone (switch a camera's sound off and keep its picture). The reply lists
+  the clips that changed, `{"clips": [{"clip", "enabled"}]}`.
 - A command that works on the selection is disabled ("no clips selected", "select a clip in the
   Project panel") until something is selected, unless the call names its targets under a key the
   command documents (`clips` / `clip` for timeline clips, `items` / `item` for project items):
@@ -262,6 +309,22 @@ filmcraft-cli --bridge 127.0.0.1:9876 exec window.workspace.color   # the runnin
 strings; dotted keys nest (`color.r=1`). `run` prints one JSON line per command
 (`{"line","id","ok","result"|"error"}`) and stops at the first failure unless `--keep-going`.
 `--save` writes back to `--project`; `--save-as path` writes elsewhere.
+A `run` line may name its result with `"as": "name"`; a later line's params then use
+`"$name.items.0"` (a dot path into that result, `$_` for the last line that succeeded, `$$` for a
+literal `$`), so one script can use the ids its own commands hand out:
+
+```jsonl
+{"id":"file.import","params":{"paths":["/media/voice.wav"]},"as":"media"}
+{"id":"timeline.place","params":{"item":"$media.items.0","track":"A1","seconds":0},"as":"vo"}
+{"id":"effects.setParam","params":{"clip":"$vo.clips.0","effect":"volume","param":"level","value":-3}}
+```
+
+A name no earlier line defined, or a path that is not in its result, fails that line.
+
+Relative file paths (`path`, `paths`, `dir`, `destination`, `executable`, and `folder` / `from` /
+`to` of `media.search` and `media.autoRelink`) are the caller's: `exec`, `run` and the MCP server
+resolve them against the working directory before the command runs, in bridge mode too, and `~/`
+is the home folder. A project therefore stores absolute paths and opens from anywhere.
 
 Runs that save over the project they opened take turns, so parallel scripts don't lose edits. Each
 holds an OS lock on `.<name>.lock` next to the project from before it reads the file until it exits;
@@ -279,6 +342,10 @@ frames: the warning stays and the exit status is 0. The export result lists the 
 `offlineMedia` (`[{item, name, path, status, error}]`, `status` as in `media.status`: `missing`,
 `offline` or `unreadable`), and `[]` when every clip it drew was online; check before exporting with
 `exec media.status` or `exec media.findMissing`.
+`media.status {decode: true}` also decodes the first, middle and last frame (or the start of the
+sound) of each online item and adds `decode: {ok: true, checked}` or `{ok: false, seconds, error}`:
+a file that opens but whose frames do not decode is drawn as nothing and is not in `offlineMedia`,
+so check this before an export.
 
 `markers.exportCsv {path}` exports all markers in the active sequence, including colours hidden
 in the UI and markers outside In/Out, sorted by start then id. The UTF-8 CSV has a header and CRLF
