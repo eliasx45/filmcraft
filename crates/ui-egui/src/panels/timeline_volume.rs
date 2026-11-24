@@ -33,16 +33,19 @@ fn level(it: &TrackItem) -> Option<&Param> {
     it.effect("volume")?.param("level")
 }
 
-/// The level (dB) the clip plays at timeline time `t`.
+/// The level (dB) the clip plays at timeline time `t`: between keyframes along the curve the
+/// mixer plays ([`filmcraft_render::audio::volume_level_db`], Premiere's fade curve), so the line
+/// shows what is heard. A fade into silence reads as the bottom of the scale.
 fn level_at(it: &TrackItem, t: Tick) -> f64 {
-    level(it).map_or(0.0, |p| p.f64_at(it.source_time_at(t)))
+    let db = it.effect("volume").map_or(0.0, |e| filmcraft_render::audio::volume_level_db(e, it.source_time_at(t)));
+    if db.is_finite() { db } else { FADER_MIN_DB }
 }
 
 /// The clip's Volume as a gain at timeline time `t`, for its waveform (1 when Volume is off or
 /// bypassed, as the mixer plays it).
 pub fn gain_at(it: &TrackItem, t: Tick) -> f32 {
     match it.effect("volume").filter(|e| e.enabled && !e.param("bypass").and_then(|p| p.value.as_bool()).unwrap_or(false)) {
-        Some(e) => filmcraft_render::audio::db_to_gain(e.f64_at("level", it.source_time_at(t))),
+        Some(e) => filmcraft_render::audio::db_to_gain(filmcraft_render::audio::volume_level_db(e, it.source_time_at(t))),
         None => 1.0,
     }
 }
@@ -409,5 +412,29 @@ mod tests {
         // damaged geometry draws nothing silly rather than looping or panicking
         assert_eq!(line(&it, body, 0.0, f32::NAN).len(), 2);
         assert!(line(&it, body, 0.0, f32::INFINITY).len() <= 4097);
+    }
+
+    /// The line used to run straight in dB between keyframes while the sound follows Premiere's
+    /// fade curve, which stays louder mid-way: the line now bends with the sound.
+    #[test]
+    fn the_line_bends_with_the_fade_curve_that_plays() {
+        let mut it = clip(1.0, false);
+        let p = it.effect_mut("volume").and_then(|e| e.param_mut("level")).unwrap();
+        // media 500 = timeline 1000 (the clip's start), media 4500 = timeline 5000 (its end)
+        p.put_keyframe(Tick(500), filmcraft_project::ParamValue::Float(0.0));
+        p.put_keyframe(Tick(4_500), filmcraft_project::ParamValue::Float(-20.0));
+        let k = filmcraft_render::audio::VOLUME_CURVE_POWER;
+        let heard = 20.0 / k * (1.0 + (10f64.powf(k * -20.0 / 20.0) - 1.0) * 0.5).log10();
+        assert!((level_at(&it, Tick(3_000)) - heard).abs() < 1e-9, "{} dB drawn, {heard} dB heard", level_at(&it, Tick(3_000)));
+        assert!(heard > -10.0 + 2.0, "the curve is not the straight dB line");
+        let body = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 80.0));
+        let mid = line(&it, body, 0.0, 400.0).into_iter().min_by(|a, b| (a.x - 200.0).abs().total_cmp(&(b.x - 200.0).abs())).unwrap();
+        assert!((mid.y - y_of(body, heard)).abs() < 0.5, "the line's midpoint sits at the level heard");
+        // the waveform is scaled by the same level
+        assert!((gain_at(&it, Tick(3_000)) - filmcraft_render::audio::db_to_gain(heard)).abs() < 1e-6);
+        // a fade into silence stays on the scale
+        let p = it.effect_mut("volume").and_then(|e| e.param_mut("level")).unwrap();
+        p.put_keyframe(Tick(4_500), filmcraft_project::ParamValue::Float(-287.5));
+        assert!(level_at(&it, Tick(4_999)).is_finite());
     }
 }
