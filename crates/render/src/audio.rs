@@ -104,8 +104,12 @@ pub(crate) fn track_input_at(
 ) -> AudioBuffer {
     let Window { start, frames, sr } = win;
     let w = crate::mixer::width_of(track.channels);
-    let live =
-        ClipLive { vol: ovs.get(&(track.id, CLIP_LANE_VOLUME.to_string())).copied(), pan: ovs.get(&(track.id, CLIP_LANE_PAN.to_string())).copied(), depth };
+    let live = ClipLive {
+        vol: ovs.get(&(track.id, CLIP_LANE_VOLUME.to_string())).copied(),
+        pan: ovs.get(&(track.id, CLIP_LANE_PAN.to_string())).copied(),
+        depth,
+        mono_track: track.channels == AudioChannels::Mono,
+    };
     let range = TimeRange::from_bounds(Tick::from_units(start, sr as i64), Tick::from_units(start + frames as i64, sr as i64));
     let mut tbuf = AudioBuffer::silence(sr, w, frames);
     for item in track.items.iter().filter(|i| i.enabled && i.range().overlaps(&range)) {
@@ -180,6 +184,8 @@ struct ClipLive {
     pan: Option<Override>,
     /// How many nested sequences deep this track is ([`crate::MAX_NEST_DEPTH`] ends the descent).
     depth: u32,
+    /// A mono track: its own panner applies the −3 dB pan law in the mixer.
+    mono_track: bool,
 }
 
 /// Balance for stereo signals (clip Panner, stereo track pan): centre = unity on both sides, turning
@@ -207,6 +213,8 @@ fn mix_item(project: &Project, item: &TrackItem, timing: &TrackItem, win: Window
     }
     let w = out.channels.len();
     let n = (a1 - a0) as usize;
+    // a clip playing one source channel (a mono file, or one picked channel)
+    let mut mono_source = false;
     let buf = if let Some(nested) = project.sequence(item.item) {
         // Past the depth limit a nest is silent, like its picture is empty, so a sequence that
         // contains itself (a damaged project; the editor refuses to make one) cannot recurse
@@ -230,8 +238,17 @@ fn mix_item(project: &Project, item: &TrackItem, timing: &TrackItem, win: Window
         if !src.info().has_audio() {
             return;
         }
+        mono_source = src.info().audio_streams.get(item.audio_stream).is_some_and(|s| {
+            let (l, r) = source_pair(item, s.channels as usize);
+            l == r
+        });
         effected(item, &|m0, len| src.audio_stream(item.audio_stream, m0, len, sr).ok(), a0, n, sr, w)
     };
+    // A mono clip on a stereo (or adaptive) track pans with the −3 dB constant-power law, as in
+    // Premiere Pro: centred, each side plays it 3 dB down (a dual-mono pair at 0 dB would be 3 dB
+    // louder than Premiere plays his mono VO and SFX). A mono track pans in the mixer instead.
+    let mono_law = w == 2 && mono_source && !live.mono_track;
+    let law = |b: f32| if mono_law { crate::mixer::pan_law_mono(b) } else { pan_gains(b) };
     // gains: clip gain × Volume (keyframed, sample-accurate) × channel volume × panner
     let clip_gain = db_to_gain(item.gain_db);
     let vol = item.effect("volume").filter(|e| e.enabled && !e.param("bypass").and_then(|p| p.value.as_bool()).unwrap_or(false));
@@ -250,8 +267,8 @@ fn mix_item(project: &Project, item: &TrackItem, timing: &TrackItem, win: Window
         let (cl, cr) = chv.map(|e| (db_to_gain(e.f64_at("left", mt)), db_to_gain(e.f64_at("right", mt)))).unwrap_or((1.0, 1.0));
         let balance = |auto: f64| live.pan.map(|o| o.at(t_tl, auto)).unwrap_or(auto);
         let (pl, pr) = match pan {
-            Some(e) => pan_gains((balance(e.f64_at("balance", mt)) / 100.0) as f32),
-            None if live.pan.is_some() => pan_gains((balance(0.0) / 100.0) as f32),
+            Some(e) => law((balance(e.f64_at("balance", mt)) / 100.0) as f32),
+            None if live.pan.is_some() || mono_law => law((balance(0.0) / 100.0) as f32),
             None => (1.0, 1.0),
         };
         let g = clip_gain * v;

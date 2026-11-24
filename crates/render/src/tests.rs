@@ -1,7 +1,7 @@
 use super::*;
 use filmcraft_media::generators::GeneratorSource;
 use filmcraft_media::{DemoScene, Generator, MediaSource};
-use filmcraft_project::{Label, MediaClip, MediaRef, SequenceSettings, TrackKind};
+use filmcraft_project::{AudioChannels, Label, MediaClip, MediaRef, SequenceSettings, TrackKind};
 use filmcraft_time::{FrameRate, TICKS_PER_SECOND, TimeRange};
 
 fn setup() -> (Project, ItemId, ItemId, ItemId, SourceMap) {
@@ -407,6 +407,60 @@ fn volume_keyframe_ramps_are_sample_accurate() {
     let mut parts = mix(&keyed, seq, &map, 3_000, 1_037);
     parts.extend(mix(&keyed, seq, &map, 4_037, 2_963));
     assert_eq!(whole, parts);
+}
+
+/// The first channel of a source's sound, as a mono file.
+struct MonoOf(SharedSource, filmcraft_media::MediaInfo);
+
+impl MediaSource for MonoOf {
+    fn info(&self) -> &filmcraft_media::MediaInfo {
+        &self.1
+    }
+    fn video_frame(&self, req: filmcraft_media::FrameRequest) -> filmcraft_media::Result<Arc<filmcraft_frame::VideoFrame>> {
+        self.0.video_frame(req)
+    }
+    fn audio(&self, start: i64, frames: usize, sample_rate: u32) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
+        let mut b = self.0.audio(start, frames, sample_rate)?;
+        b.channels.truncate(1);
+        Ok(b)
+    }
+}
+
+#[test]
+fn mono_clips_pan_with_the_minus_3_db_law_on_stereo_tracks() {
+    // Premiere plays a centred mono clip 3 dB down on each side of a stereo track; a dual-mono
+    // pair at 0 dB made his mono VO 3 dB louder in FilmCraft. A stereo source stays at unity.
+    let mono = |pan: Option<f64>, track: AudioChannels| {
+        let (mut p, seq, mut map) = tone_with(&[]);
+        let id = p.sequence(seq).unwrap().audio_tracks[0].items[0].item;
+        let tone = map.0[&id].clone();
+        let mut info = tone.info().clone();
+        info.audio_streams[0].channels = 1;
+        if let Some(it) = p.item_mut(id).and_then(|i| i.as_media_mut()) {
+            it.info = info.clone();
+        }
+        map.0.insert(id, Arc::new(MonoOf(tone, info)));
+        let q = p.sequence_mut(seq).unwrap();
+        q.audio_tracks[0].channels = track;
+        if let Some(b) = pan {
+            q.audio_tracks[0].items[0].effect_mut("panner").unwrap().param_mut("balance").unwrap().value = ParamValue::Float(b);
+        }
+        let b = audio::mix_sequence(&p, p.sequence(seq).unwrap(), 24_000, 4_800, &map);
+        let peak = |c: &[f32]| 20.0 * c.iter().fold(0f32, |m, s| m.max(s.abs())).log10();
+        (peak(&b.channels[0]), peak(&b.channels[1]))
+    };
+    // the tone is −20 dBFS
+    let (l, r) = mono(None, AudioChannels::Stereo);
+    assert!((l + 23.01).abs() < 0.05 && (r + 23.01).abs() < 0.05, "centred mono clip: {l:.2} / {r:.2} dBFS, expected −23.01 each");
+    let (l, r) = mono(Some(-100.0), AudioChannels::Stereo);
+    assert!((l + 20.0).abs() < 0.05 && r < -90.0, "hard left: {l:.2} / {r:.2} dBFS");
+    let (l, r) = mono(None, AudioChannels::Adaptive);
+    assert!((l + 23.01).abs() < 0.05 && (r + 23.01).abs() < 0.05, "adaptive track: {l:.2} / {r:.2}");
+    // a stereo source is untouched
+    let (p, seq, map) = tone_with(&[]);
+    let b = audio::mix_sequence(&p, p.sequence(seq).unwrap(), 24_000, 4_800, &map);
+    let l = 20.0 * b.channels[0].iter().fold(0f32, |m, s| m.max(s.abs())).log10();
+    assert!((l + 20.0).abs() < 0.05, "stereo source: {l:.2} dBFS");
 }
 
 #[test]
