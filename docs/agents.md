@@ -61,6 +61,11 @@ is, to find it again. An explicit `time` keeps its place, outside the clip too, 
 only the playhead (when no `time` is given) is held to the clip's last tick. `effects.deleteKeyframe`
 returns `{"removed": true}` or `{"removed": false}` (no keyframe sat exactly at `mediaTime`).
 
+`effects.setInterpolation` takes `linear`, `bezier`, `autoBezier`, `continuousBezier`, `hold`,
+`easeIn` or `easeOut` (case, spaces, `_` and `-` ignored, so the menu's `Ease In` works too). Any
+other value is an error that lists them, not linear; Easy Ease on both sides of a key is the
+command `keyframes.easyEase`.
+
 `effects.inspect {clip}` reads a clip's effect stack back as plain JSON, so an agent can check what
 it wrote: `{clip, name, track, start, end, sourceIn, speed, reverse, enabled, effects: [{index,
 effect, name, enabled, masks, params: {id: {value, keyframes: [{mediaTime, time, value,

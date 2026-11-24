@@ -4330,17 +4330,31 @@ fn reset_params(e: &mut filmcraft_project::EffectInstance, only: Option<&str>, f
     any
 }
 
-/// The `interpolation` parameter; a missing or unknown name is linear.
-pub(crate) fn interpolation_p(p: &Value) -> filmcraft_project::Interpolation {
-    match str_p(p, "interpolation").unwrap_or("linear").to_ascii_lowercase().as_str() {
-        "bezier" => filmcraft_project::Interpolation::Bezier,
-        "autobezier" => filmcraft_project::Interpolation::AutoBezier,
-        "continuousbezier" => filmcraft_project::Interpolation::ContinuousBezier,
-        "hold" => filmcraft_project::Interpolation::Hold,
-        "easein" => filmcraft_project::Interpolation::EaseIn,
-        "easeout" => filmcraft_project::Interpolation::EaseOut,
-        _ => filmcraft_project::Interpolation::Linear,
-    }
+/// The `interpolation` parameter (missing: linear). An unknown name is an error, not linear: an
+/// agent asking for `"easyEase"` must not get straight ramps reported as success.
+pub(crate) fn interpolation_p(p: &Value, cmd: &str) -> Result<filmcraft_project::Interpolation> {
+    use filmcraft_project::Interpolation as I;
+    let Some(v) = p.get("interpolation").filter(|v| !v.is_null()) else { return Ok(I::Linear) };
+    let name = v.as_str().unwrap_or_default();
+    // `easeIn`, `Ease In`, `ease_in` and `EASE-IN` all name the same mode
+    let key: String = name.chars().filter(|c| !matches!(c, ' ' | '_' | '-')).collect::<String>().to_ascii_lowercase();
+    Ok(match key.as_str() {
+        "linear" => I::Linear,
+        "bezier" => I::Bezier,
+        "autobezier" => I::AutoBezier,
+        "continuousbezier" => I::ContinuousBezier,
+        "hold" => I::Hold,
+        "easein" => I::EaseIn,
+        "easeout" => I::EaseOut,
+        _ => {
+            return Err(bad(
+                cmd,
+                format!(
+                    "unknown interpolation {v}: use linear, bezier, autoBezier, continuousBezier, hold, easeIn or easeOut (Easy Ease on both sides is the keyframes.easyEase command)"
+                ),
+            ));
+        }
+    })
 }
 
 /// `effects.addKeyframe` / `deleteKeyframe` / `moveKeyframe` / `setKeyframe` / `setKeyframeInterpolation`.
@@ -4356,7 +4370,7 @@ fn keyframe_op(s: &mut Session, p: &Value, op: &str) -> Result<Value> {
     let playhead = s.playhead();
     let mtime = p.get("mediaTime").and_then(Value::as_i64).map(Tick);
     let to = p.get("to").and_then(Value::as_i64).map(Tick);
-    let interp = interpolation_p(p);
+    let interp = interpolation_p(p, "effects.setInterpolation")?;
     let label = match op {
         "add" => "Add Keyframe",
         "delete" => "Delete Keyframe",

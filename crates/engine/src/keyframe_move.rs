@@ -249,7 +249,7 @@ pub(crate) fn interpolate_many(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(SET, "keyframe count must be between 1 and 4096"));
     }
     let keys: Vec<Key> = serde_json::from_value(Value::Array(raw.clone())).map_err(|_| bad(SET, "invalid keyframe reference"))?;
-    let kind = crate::commands::interpolation_p(p);
+    let kind = crate::commands::interpolation_p(p, SET)?;
     s.edit_sequence("Keyframe Interpolation", |sequence, _, _| {
         for key in &keys {
             let lane = (key.clip, key.effect, key.mask, key.param.clone());
@@ -375,10 +375,30 @@ mod tests {
             json!({"keyframes":[{"clip":keys[0]["clip"],"effect":u64::MAX,"param":"scale","time":0}],"interpolation":"hold"}),
             json!({"keyframes":[{"clip":keys[0]["clip"],"effect":0,"param":"scale","mask":3,"time":0}],"interpolation":"hold"}),
             json!({"keyframes":"all","interpolation":"hold"}),
+            // an unknown mode is refused, not applied as linear
+            json!({"keyframes":[keys[0]],"interpolation":"easyEase"}),
+            json!({"keyframes":[keys[0]],"interpolation":3}),
         ] {
             assert!(s.execute(SET, request).is_err());
             assert!(Arc::ptr_eq(&before, &s.project));
         }
+    }
+
+    #[test]
+    fn one_key_interpolation_refuses_unknown_modes_and_takes_shown_names() {
+        const SET: &str = "effects.setInterpolation";
+        let (mut s, keys) = fixture();
+        let key = |k: &Value| json!({"clip": k["clip"], "effect": k["effect"], "param": k["param"], "mediaTime": k["time"]});
+        let mut p = key(&keys[0]);
+        p["interpolation"] = json!("easyEase");
+        let before = s.project.clone();
+        let e = s.execute(SET, p.clone()).unwrap_err().to_string();
+        assert!(e.contains("easyEase") && e.contains("keyframes.easyEase"), "{e}");
+        assert!(Arc::ptr_eq(&before, &s.project), "nothing changed");
+        // the menu's label works as well as the id
+        p["interpolation"] = json!("Ease In");
+        s.execute(SET, p).unwrap();
+        assert_eq!(values(&s, &keys[0])[0].interp, Interpolation::EaseIn);
     }
 
     #[test]
