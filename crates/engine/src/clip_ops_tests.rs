@@ -19,7 +19,7 @@ fn item_named(s: &Session, name: &str) -> ItemId {
 }
 
 fn v1(s: &Session) -> Vec<TrackItem> {
-    s.active_sequence().unwrap().video_tracks[0].items.clone()
+    s.active_sequence().unwrap().video_tracks[0].items.to_vec()
 }
 
 fn clip(s: &Session, id: u64) -> TrackItem {
@@ -187,7 +187,7 @@ fn paste_attributes_with_scaled_keyframes_and_remove_attributes() {
     assert!(got.effect("gaussian_blur").is_none());
     assert_eq!(f64_param(&got, "opacity", "opacity"), 40.0);
     // audio: volume pasted onto another audio clip
-    let aud = s.active_sequence().unwrap().audio_tracks[0].items.clone();
+    let aud = s.active_sequence().unwrap().audio_tracks[0].items.to_vec();
     s.execute("timeline.select", json!({"clips": [aud[0].id.0]})).unwrap();
     s.execute("effects.setParam", json!({"clip": aud[0].id.0, "effect": "volume", "param": "level", "value": -3.0})).unwrap();
     s.execute("sequence.linkedSelection", json!({"on": false})).unwrap();

@@ -405,7 +405,7 @@ pub(crate) mod tests {
         let s = p.new_sequence("s", SequenceSettings { frame_rate: FrameRate::FPS_24, ..Default::default() }, 1, 0, None);
         let mut seq = p.sequence(s).cloned().expect("sequence");
         let track = seq.video_tracks[0].id;
-        seq.video_tracks[0].items = items;
+        seq.video_tracks[0].items = items.into();
         let row = Rect::from_min_max(pos2(0.0, TOP), pos2(2000.0, TOP + 60.0));
         let layout = Layout {
             content: row,

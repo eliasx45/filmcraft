@@ -682,7 +682,7 @@ pub(crate) fn overwrite(track: &mut Track, item: TrackItem, alloc: &mut dyn FnMu
         }
     }
     out.push(item);
-    track.items = out;
+    track.items = out.into();
     track.sort();
 }
 

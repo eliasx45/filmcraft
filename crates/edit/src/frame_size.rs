@@ -80,7 +80,7 @@ mod tests {
         let mut p = Project::new("t");
         let s = p.new_sequence("s", SequenceSettings::default(), 2, 1, None);
         let mut seq = p.sequence(s).unwrap().clone();
-        seq.video_tracks[0].items = items;
+        seq.video_tracks[0].items = items.into();
         seq
     }
 

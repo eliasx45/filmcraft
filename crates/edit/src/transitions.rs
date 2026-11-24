@@ -267,7 +267,7 @@ mod tests {
         let s = p.new_sequence("s", SequenceSettings { frame_rate: R, ..Default::default() }, 1, 0, None);
         let mut q = p.sequence(s).unwrap().clone();
         let t = &mut q.video_tracks[0];
-        t.items = vec![clip(1, 0, 48), clip(2, 48, 48), clip(3, 96, 48)];
+        t.items = vec![clip(1, 0, 48), clip(2, 48, 48), clip(3, 96, 48)].into();
         t.transitions = vec![transition(1, 36, 24, Some(1), Some(2)), transition(2, 0, 12, None, Some(1)), transition(3, 132, 12, Some(3), None)];
         q
     }

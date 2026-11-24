@@ -1507,8 +1507,8 @@ mod marquee_tests {
         let mut p = filmcraft_project::Project::new("t");
         let id = p.new_sequence("s", filmcraft_project::SequenceSettings::default(), 1, 1, None);
         let mut seq = p.sequence(id).cloned().expect("sequence");
-        seq.video_tracks[0].items = vec![crate::panels::timeline_hit::tests::clip(1, 100.0, 300.0)];
-        seq.audio_tracks[0].items = vec![crate::panels::timeline_hit::tests::clip(2, 100.0, 300.0)];
+        seq.video_tracks[0].items = vec![crate::panels::timeline_hit::tests::clip(1, 100.0, 300.0)].into();
+        seq.audio_tracks[0].items = vec![crate::panels::timeline_hit::tests::clip(2, 100.0, 300.0)].into();
         let mut l = layout(0.0, 0.0);
         let band = Rect::from_min_max(pos2(0.0, 320.0), pos2(1000.0, 380.0));
         l.rows = vec![

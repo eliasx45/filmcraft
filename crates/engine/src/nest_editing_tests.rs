@@ -14,7 +14,7 @@ fn demo() -> Session {
 }
 
 fn clips(s: &Session, kind: TrackKind, idx: usize) -> Vec<TrackItem> {
-    s.active_sequence().unwrap().tracks(kind)[idx].items.clone()
+    s.active_sequence().unwrap().tracks(kind)[idx].items.to_vec()
 }
 
 /// A subsequence of the first three V1 clips of the demo (with their sound and the transitions

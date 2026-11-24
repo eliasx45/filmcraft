@@ -165,7 +165,7 @@ fn join_through_edits_joins_only_the_right_clicked_cut() {
     // the cut between the 2nd and 3rd pieces
     d.right_click(pieces[2], 0.0);
     d.click("timeline.editPointMenu.joinThroughEdits");
-    let items = d.seq().video_tracks[0].items.clone();
+    let items = d.seq().video_tracks[0].items.to_vec();
     assert_eq!(items.len(), n - 1, "one cut joined");
     assert_eq!((items[0].id, items[1].id), (pieces[0], pieces[1]), "the other through edit is still there");
 

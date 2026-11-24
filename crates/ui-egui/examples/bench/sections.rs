@@ -325,9 +325,9 @@ pub fn big_sequence(s: &mut Session, item: ItemId, name: &str, seed: u64) -> (It
             }
             let q = p.sequence_mut(seq).expect("seq");
             if t < 12 {
-                q.video_tracks[t].items = items;
+                q.video_tracks[t].items = items.into();
             } else {
-                q.audio_tracks[t - 12].items = items;
+                q.audio_tracks[t - 12].items = items.into();
             }
         }
         st.active_sequence = Some(seq);

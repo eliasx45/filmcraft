@@ -334,7 +334,7 @@ fn join_one_through_edit_by_its_cut() {
 #[test]
 fn join_by_cut_rejects_hostile_parameters() {
     let mut s = demo();
-    let items = s.active_sequence().unwrap().video_tracks[0].items.clone();
+    let items = s.active_sequence().unwrap().video_tracks[0].items.to_vec();
     let before = s.active_sequence().unwrap().clone();
     for cut in [json!([]), json!([1]), json!([1, 2, 3]), json!("x"), json!([-1, 2]), json!([u64::MAX, 0]), json!([items[0].id.0, items[1].id.0])] {
         assert!(s.execute("sequence.joinThroughEdits", json!({"cut": cut})).is_err(), "{cut}");

@@ -208,7 +208,7 @@ mod tests {
         let mut p = filmcraft_project::Project::new("t");
         let id = p.new_sequence("s", SequenceSettings::default(), 1, 1, None);
         let mut q = p.sequence(id).unwrap().clone();
-        q.video_tracks[0].items = items;
+        q.video_tracks[0].items = items.into();
         q
     }
 
@@ -282,7 +282,7 @@ mod tests {
     #[test]
     fn gaps_on_tracks_and_sequence() {
         let mut q = seq_with(vec![item(10, 10, 20, 0), item(11, 50, 10, 0)]);
-        q.audio_tracks[0].items = vec![item(20, 0, 15, 0), item(21, 40, 15, 0)];
+        q.audio_tracks[0].items = vec![item(20, 0, 15, 0), item(21, 40, 15, 0)].into();
         assert_eq!(track_gaps(&q.video_tracks[0]), vec![TimeRange::from_bounds(Tick(0), Tick(10)), TimeRange::from_bounds(Tick(30), Tick(50))]);
         assert_eq!(sequence_gaps(&q), vec![TimeRange::from_bounds(Tick(30), Tick(40))]);
         assert_eq!(q.audio_tracks[0].kind, TrackKind::Audio);

@@ -434,7 +434,7 @@ fn audio_transition_on_a_cut_crossfades_through_the_handles() {
     };
     r.track(1).items.clear();
     let t0 = r.track(0);
-    t0.items = vec![a, b];
+    t0.items = vec![a, b].into();
     t0.transitions.push(tr);
     // the incoming clip plays media sample 96 000 at the cut (sample 48 000)
     let b_at = |s: i64| ramp(s + 48_000, 0);
