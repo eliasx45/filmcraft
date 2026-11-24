@@ -141,13 +141,13 @@ pub type Layout = craft_ui::docking::Layout<PanelKind>;
 /// What a saved workspace stores: its layout, closed panels and lock.
 pub type Workspace = craft_ui::docking::Workspace<PanelKind>;
 
-fn tabs(p: &[PanelKind], active: usize) -> Node<PanelKind> {
+pub(crate) fn tabs(p: &[PanelKind], active: usize) -> Node<PanelKind> {
     Node::Tabs { panels: p.to_vec(), active }
 }
-fn hsplit(size: SplitSize, a: Node<PanelKind>, b: Node<PanelKind>) -> Node<PanelKind> {
+pub(crate) fn hsplit(size: SplitSize, a: Node<PanelKind>, b: Node<PanelKind>) -> Node<PanelKind> {
     Node::Split { axis: SplitAxis::Horizontal, size, first: Box::new(a), second: Box::new(b) }
 }
-fn vsplit(size: SplitSize, a: Node<PanelKind>, b: Node<PanelKind>) -> Node<PanelKind> {
+pub(crate) fn vsplit(size: SplitSize, a: Node<PanelKind>, b: Node<PanelKind>) -> Node<PanelKind> {
     Node::Split { axis: SplitAxis::Vertical, size, first: Box::new(a), second: Box::new(b) }
 }
 
@@ -169,6 +169,11 @@ pub struct WorkspacePrefs {
     /// Premiere (#2421). Reset to Saved Layout still returns to the saved layout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<SavedWorkspace>,
+    /// The order of Window ▸ Workspaces, as Premiere's workspaces bar orders its menu (fork): these
+    /// names first, then the others alphabetically. Workspace slots 1–9 (`window.workspace.slot1`…,
+    /// ⌥⇧1…9 in Premiere) switch to the workspace at that place. Empty: one alphabetical list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
 }
 
 /// A named workspace. `workspace` is a craft-ui [`Workspace`] kept as JSON, so one unreadable
@@ -243,6 +248,33 @@ pub fn names(prefs: &WorkspacePrefs) -> Vec<String> {
     }
     v.sort_by_key(|n| n.to_lowercase());
     v
+}
+
+/// Window ▸ Workspaces in menu order: the names of [`WorkspacePrefs::order`] that exist (each once),
+/// then the others alphabetically ([`names`]).
+pub fn ordered_names(prefs: &WorkspacePrefs) -> Vec<String> {
+    let all = names(prefs);
+    let mut v: Vec<String> = Vec::new();
+    for n in &prefs.order {
+        if let Some(found) = all.iter().find(|a| *a == n)
+            && !v.contains(found)
+        {
+            v.push(found.clone());
+        }
+    }
+    v.extend(all.into_iter().filter(|n| !prefs.order.contains(n)));
+    v
+}
+
+/// How many workspace slots there are (Premiere's Workspace 1–9, ⌥⇧1…9).
+pub const SLOTS: usize = 9;
+
+/// The workspace in slot `n` (1–9): the `n`th of Window ▸ Workspaces ([`ordered_names`]).
+pub fn slot(prefs: &WorkspacePrefs, n: usize) -> Option<String> {
+    if !(1..=SLOTS).contains(&n) {
+        return None;
+    }
+    ordered_names(prefs).into_iter().nth(n - 1)
 }
 
 /// The workspace called `query` (any case, spaces optional).
@@ -880,7 +912,12 @@ mod tests {
             "floating": [{"root": {"Split": {"axis": "Vertical", "size": {"FixedFirst": 100.0},
                 "first": {"Tabs": {"panels": ["Info"], "active": 0}}, "second": {"Tabs": {"panels": ["Effects"], "active": 0}}}},
                 "rect": [10.0, 20.0, 300.0, 304.0]}]}, "hidden": []});
-        let prefs = WorkspacePrefs { saved: vec![SavedWorkspace { name: "Mine".into(), workspace, ..Default::default() }], current: "Mine".into(), last: None };
+        let prefs = WorkspacePrefs {
+            saved: vec![SavedWorkspace { name: "Mine".into(), workspace, ..Default::default() }],
+            current: "Mine".into(),
+            last: None,
+            order: Vec::new(),
+        };
         let loaded = saved_docking(&prefs, "Mine");
         assert!(loaded.is_docked(PanelKind::Tools) && loaded.is_visible(PanelKind::Info) && loaded.is_visible(PanelKind::Effects), "{loaded:?}");
         let root = loaded.root.as_ref().unwrap();
@@ -927,7 +964,7 @@ mod tests {
         assert_eq!(*size, SplitSize::FixedFirst(300.0));
         assert_eq!(saved_docking(&prefs, "Broken"), workspace("Broken"));
         let saved = SavedWorkspace { name: "Mine".into(), workspace: serde_json::to_value(Workspace::new(mine.clone())).unwrap(), ..Default::default() };
-        let prefs = WorkspacePrefs { saved: vec![saved], current: "Mine".into(), last: None };
+        let prefs = WorkspacePrefs { saved: vec![saved], current: "Mine".into(), last: None, order: Vec::new() };
         let text = serde_json::to_string(&prefs).unwrap();
         assert!(!text.contains("\"layout\":{\"Split\""), "{text}");
         let back: WorkspacePrefs = serde_json::from_str(&text).unwrap();
@@ -970,7 +1007,7 @@ mod tests {
             saved: Vec<OldSaved>,
         }
         let read = |layout: &Layout| {
-            let prefs = WorkspacePrefs { saved: vec![SavedWorkspace::new("Mine", layout).unwrap()], current: "Mine".into(), last: None };
+            let prefs = WorkspacePrefs { saved: vec![SavedWorkspace::new("Mine", layout).unwrap()], current: "Mine".into(), last: None, order: Vec::new() };
             let text = serde_json::to_string(&prefs).unwrap();
             assert_eq!(saved_docking(&serde_json::from_str(&text).unwrap(), "Mine"), *layout, "{text}");
             let old: OldPrefs = serde_json::from_str(&text).unwrap();

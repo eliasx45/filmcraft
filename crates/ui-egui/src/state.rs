@@ -357,6 +357,9 @@ pub struct MonitorView {
     /// Snap in Program Monitor: graphic drags snap to guides, the frame edges and centre.
     pub snap: bool,
     pub guides: Vec<Guide>,
+    /// Program monitor ▸ Direct Manipulation (fork, Premiere's ⌘T): the selected clip's transform
+    /// handles (Motion, Transform, Corner Pin) on the picture. Off, the picture shows none.
+    pub direct_manipulation: bool,
 }
 
 impl Default for MonitorView {
@@ -382,6 +385,7 @@ impl Default for MonitorView {
             lock_guides: false,
             snap: true,
             guides: Vec::new(),
+            direct_manipulation: true,
         }
     }
 }
@@ -499,6 +503,10 @@ pub struct UiState {
     /// Effect Controls: the keyframe area's time zoom, the graphs' value zoom and height.
     #[serde(default)]
     pub ec_graph: crate::panels::effect_controls::zoom::GraphView,
+    /// Effect Controls ▸ Show Only Keyframed Properties (fork, Premiere's ⇧F9 filter): only the
+    /// properties with keyframes, under their effects, are listed.
+    #[serde(default)]
+    pub ec_keyframed_only: bool,
     pub show_menu_bar: bool,
     /// The header bar (Home, Import, Edit, Export, workspaces). An app that embeds FilmCraft can hide it.
     #[serde(default = "shown")]
@@ -1058,6 +1066,7 @@ impl Default for UiState {
             collapsed_fx: vec![],
             effect_controls_split: 0.0,
             ec_graph: Default::default(),
+            ec_keyframed_only: false,
             show_menu_bar: true,
             show_header: true,
             show_status_bar: true,

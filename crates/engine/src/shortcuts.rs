@@ -641,18 +641,30 @@ impl Shortcuts {
     }
 
     /// Apply a preset table: listed commands get exactly the listed keys, and a listed key is taken
-    /// away from whatever else had it in that context.
+    /// away from whatever else had it in that context. A key position (`Physical+…`, the fork's
+    /// AZERTY preset) also takes the key from a default bound to the same key name by character
+    /// (`Physical+Alt+Shift+1` from the Editing workspace's `Alt+Shift+1`): on the number row they
+    /// are one key, and the default would show beside it in the menus. Other entries of the table
+    /// keep theirs: on AZERTY `Physical+Cmd+M` (the `,` key) and `Cmd+M` are two keys.
     fn apply_table(&self, b: &mut Vec<Binding>, table: &[Entry]) {
         let listed: Vec<&str> = table.iter().map(|e| e.0).filter(|c| self.known(c)).collect();
         b.retain(|x| !listed.contains(&x.command.as_str()));
+        let mut added: Vec<Binding> = Vec::new();
         for (c, k, p) in table {
             if !self.known(c) {
                 continue;
             }
             let nb = Binding::new(c, k, panel_opt(p));
-            b.retain(|o| !(o.context() == nb.context() && o.chord() == nb.chord()));
-            b.push(nb);
+            let new = nb.chord();
+            let by_character = |o: &Binding| match (o.chord(), &new) {
+                (Some(old), Some(new)) => new.physical && !old.physical && old.mods == new.mods && old.key == new.key,
+                _ => false,
+            };
+            added.retain(|o| !(o.context() == nb.context() && o.chord() == new));
+            b.retain(|o| !(o.context() == nb.context() && (o.chord() == new || by_character(o))));
+            added.push(nb);
         }
+        b.extend(added);
     }
 
     fn presets_dir(&self) -> Option<PathBuf> {

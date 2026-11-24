@@ -169,7 +169,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
                     ui.set_min_width(220.0);
-                    for w in crate::dock::names(&app.workspaces) {
+                    for w in crate::dock::ordered_names(&app.workspaces) {
                         let sel = app.ui.workspace == w;
                         if ui.selectable_label(sel, crate::i18n::t(&w)).clicked() {
                             app.set_workspace(&w);

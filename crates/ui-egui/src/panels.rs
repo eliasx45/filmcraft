@@ -468,6 +468,11 @@ pub(crate) fn panel_items(app: &mut FilmcraftApp, ui: &mut egui::Ui, p: PanelKin
         ui.separator();
         close |= project::panel_menu(app, ui);
     }
+    if p == PanelKind::EffectControls {
+        ui.separator();
+        let r = ui.checkbox(&mut app.ui.ec_keyframed_only, tl!("Show Only Keyframed Properties"));
+        app.auto.add("panel.menu.EffectControls.keyframedOnly", r.rect, "Show Only Keyframed Properties");
+    }
     if p == PanelKind::MediaBrowser {
         ui.separator();
         close |= media_browser::panel_menu(app, ui);

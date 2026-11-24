@@ -101,6 +101,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     uic!("view.addGuide", "Add Guide…", ["View"], None),
     uic!("view.clearGuides", "Clear Guides", ["View"], None),
     uic!("view.snapInProgramMonitor", "Snap in Program Monitor", ["View"], None),
+    // the Program monitor's transform handles on the picture (fork; Premiere's ⌘T toggle)
+    uic!("view.directManipulation", "Direct Manipulation", ["View"], None),
     // the monitors' wrench menus only, as in the reference app
     uic!("view.transparencyGrid", "Transparency Grid", [], None),
     uic!("view.safeMargins", "Safe Margins", ["View", "Guide Templates"], None),
@@ -132,6 +134,19 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     uic!("window.workspace.saveChanges", "Save Changes to this Workspace", ["Window", "Workspaces"], None),
     uic!("window.workspace.saveAs", "Save as New Workspace…", ["Window", "Workspaces"], None),
     uic!("window.workspace.edit", "Edit Workspaces…", ["Window", "Workspaces"], None),
+    // user profiles (fork, `profiles.rs`): one person's keyboard, workspaces and settings together
+    uic!("profile.elias", "Elias Premiere (AZERTY)", ["Window", "User Profiles"], None),
+    // Premiere's Workspace 1–9: the workspace at that place in Window ▸ Workspaces (fork; no
+    // default keys, the Elias Premiere preset puts them on ⌥⇧1…9)
+    uic!("window.workspace.slot1", "Workspace 1", [], None),
+    uic!("window.workspace.slot2", "Workspace 2", [], None),
+    uic!("window.workspace.slot3", "Workspace 3", [], None),
+    uic!("window.workspace.slot4", "Workspace 4", [], None),
+    uic!("window.workspace.slot5", "Workspace 5", [], None),
+    uic!("window.workspace.slot6", "Workspace 6", [], None),
+    uic!("window.workspace.slot7", "Workspace 7", [], None),
+    uic!("window.workspace.slot8", "Workspace 8", [], None),
+    uic!("window.workspace.slot9", "Workspace 9", [], None),
     uic!("tool.selection", "Selection Tool", [], Some("V")),
     uic!("tool.trackSelectForward", "Track Select Forward Tool", [], Some("A")),
     uic!("tool.trackSelectBackward", "Track Select Backward Tool", [], Some("Shift+A")),
@@ -346,6 +361,12 @@ pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut
         return Ok(Value::Null);
     }
     if let Some(r) = crate::panels::workspaces::route(app, id, &params) {
+        return r;
+    }
+    if let Some(r) = crate::profiles::route(app, ctx, id, &params) {
+        if let Err(e) = &r {
+            app.ui.status = e.clone();
+        }
         return r;
     }
     if let Some(t) = id.strip_prefix("tool.") {

@@ -85,7 +85,6 @@ impl FilmcraftApp {
         // panel still wins a tie). Before matching was exact, the Timeline's `Delete` (Clear)
         // swallowed the app-wide `Shift+Delete` (Ripple Delete) this way (#680).
         let focused = self.ui.focused.title();
-        let mut fire = Vec::new();
         // Ease In / Ease Out (1 / 2 with Effect Controls focused) need selected keyframes; without
         // any, the key goes on to its next binding (camera select, step back…)
         let has_keyframes = !self.ui.keyframe_selection.is_empty();
@@ -129,6 +128,12 @@ impl FilmcraftApp {
         // a binding to a key position (`Physical+`, the fork's AZERTY digit row) goes before a
         // binding to the same chord by character
         candidates.sort_by_key(|b| std::cmp::Reverse((menus::specificity(b.0), b.4)));
+        // The presses this pass consumed, and where in the pass each fired binding's first press
+        // was: bindings run in the order their keys were pressed, not in binding order, so two
+        // quick shortcuts that land in one slow frame (⌥⇧é then ⌥⇧&, Workspace 2 then 1) still
+        // end where the last key says.
+        let mut taken = vec![false; i.events.len()];
+        let mut fired: Vec<(usize, String)> = Vec::new();
         for (m, k, id, _, physical) in candidates {
             if !has_keyframes && crate::panels::effect_controls::eases_keyframes(id) {
                 continue;
@@ -144,11 +149,18 @@ impl FilmcraftApp {
             if divider_focused && matches!(k, egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::ArrowUp | egui::Key::ArrowDown) {
                 continue;
             }
-            if consume_chord(i, *m, *k, repeats_when_held(id), *physical) {
-                fire.push(id.clone());
+            for at in consume_chord(&i.events, &mut taken, *m, *k, repeats_when_held(id), *physical) {
+                fired.push((at, id.clone()));
             }
         }
-        fire
+        let mut n = 0;
+        i.events.retain(|_| {
+            let keep = !taken.get(n).copied().unwrap_or(false);
+            n += 1;
+            keep
+        });
+        fired.sort_by_key(|(at, _)| *at);
+        fired.into_iter().map(|(_, id)| id).collect()
     }
 
     /// Run the commands of the bindings `match_shortcuts` fired, as the focused panel scopes them.
@@ -262,26 +274,44 @@ fn repeats_when_held(id: &str) -> bool {
 
 /// Like `InputState::consume_key`, but the held modifiers must be exactly the chord's
 /// (`menus::chord_held`): egui's `consume_key` ignores extra modifiers, so Ctrl+Alt+Cmd+N ran
-/// File ▸ New ▸ Project (Cmd+Alt+N). Every press of the chord is consumed; it fires on key repeats
-/// too when `repeats`, else only on a fresh press, and the repeats are still consumed so they
-/// can't reach a less specific binding.
+/// File ▸ New ▸ Project (Cmd+Alt+N). Every press of the chord not `taken` yet is marked taken.
+/// Returns where in `events` the binding fires: once for every fresh press, so quick taps that
+/// land in one slow frame are not lost (three taps of D step three frames); with none, once for
+/// the OS key repeats of a held key when `repeats`. Repeats that don't fire are still taken so
+/// they can't reach a less specific binding.
 ///
 /// A `physical` binding (`Physical+…` in a shortcut set) names the key's position, not its
 /// character: the event's physical key must be `key`, with exactly the chord's modifiers (the
 /// AZERTY digit row sends `&`, `é`, `"`… for 1, 2, 3).
-fn consume_chord(i: &mut egui::InputState, modifiers: egui::Modifiers, key: egui::Key, repeats: bool, physical: bool) -> bool {
-    let mut fires = false;
+fn consume_chord(events: &[egui::Event], taken: &mut [bool], modifiers: egui::Modifiers, key: egui::Key, repeats: bool, physical: bool) -> Vec<usize> {
+    let mut presses = Vec::new();
+    let mut first_repeat = None;
     let chord = |k: egui::Key, physical_key: Option<egui::Key>, m: egui::Modifiers| {
         if physical { physical_key.unwrap_or(k) == key && m.matches_exact(modifiers) } else { k == key && menus::chord_held(m, k, modifiers) }
     };
-    i.events.retain(|e| match e {
-        egui::Event::Key { key: k, physical_key, modifiers: m, pressed: true, repeat, .. } if chord(*k, *physical_key, *m) => {
-            fires |= repeats || !repeat;
-            false
+    for (at, e) in events.iter().enumerate() {
+        let Some(slot) = taken.get_mut(at) else { break };
+        if *slot {
+            continue;
         }
-        _ => true,
-    });
-    fires
+        if let egui::Event::Key { key: k, physical_key, modifiers: m, pressed: true, repeat, .. } = e
+            && chord(*k, *physical_key, *m)
+        {
+            *slot = true;
+            if !repeat {
+                presses.push(at);
+            } else if first_repeat.is_none() {
+                first_repeat = Some(at);
+            }
+        }
+    }
+    if presses.is_empty()
+        && repeats
+        && let Some(at) = first_repeat
+    {
+        presses.push(at);
+    }
+    presses
 }
 
 /// Whether a shortcut chord must be left alone because a text field is focused.
@@ -444,6 +474,25 @@ mod key_repeat_tests {
         assert!(fired(vec![space(true, Modifiers::SHIFT)]).is_empty());
     }
 
+    /// Two shortcuts pressed in one (slow) frame run in the order they were pressed, whatever the
+    /// order of their bindings: Shift+D then D ends on D's command last. Before, the more specific
+    /// binding always ran first, so Workspace 6 then Workspace 1 in one frame ended on 6.
+    #[test]
+    fn shortcuts_in_one_frame_run_in_key_order() {
+        let key = |k: Key, m: Modifiers| Event::Key { key: k, physical_key: Some(k), pressed: true, repeat: false, modifiers: m };
+        assert_eq!(fired(vec![key(Key::L, Modifiers::SHIFT), key(Key::L, Modifiers::NONE)]), ["playback.slowForward", "playback.forward"]);
+        assert_eq!(fired(vec![key(Key::L, Modifiers::NONE), key(Key::L, Modifiers::SHIFT)]), ["playback.forward", "playback.slowForward"]);
+    }
+
+    /// Quick taps of one key that land in one slow frame each fire: three taps of → step three
+    /// frames. Before, a chord fired once per frame, so on a busy machine taps were lost (15 quick
+    /// presses of D in his preset moved the playhead 3 frames).
+    #[test]
+    fn quick_taps_in_one_frame_all_fire() {
+        let right = Event::Key { key: Key::ArrowRight, physical_key: Some(Key::ArrowRight), pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        assert_eq!(fired(vec![right.clone(), right.clone(), right]), ["playhead.stepForward"; 3]);
+    }
+
     /// Frame stepping is meant to be held: its repeats keep firing.
     #[test]
     fn held_arrow_keeps_stepping() {
@@ -519,3 +568,7 @@ mod exact_modifier_tests {
         assert_eq!(fired(PanelKind::Timeline, Key::Plus, cmd()), equals);
     }
 }
+
+#[cfg(test)]
+#[path = "keys_azerty_tests.rs"]
+mod keys_azerty_tests;
