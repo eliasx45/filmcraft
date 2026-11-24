@@ -193,3 +193,5 @@ Ranked; detail and "done when" in [docs/roadmap.md](docs/roadmap.md) and [docs/g
 - 2026-10-15 (fork): integrate PR #1694 Premiere project importer with synthetic regression coverage; real-project fidelity remains unverified.
 
 - 2026-10-15 (fork): Elias Premiere (AZERTY) keyboard preset for macOS and Windows, with physical-key support; see [shortcut mapping and limitations](docs/fork/elias-shortcuts.md).
+
+- 2026-11-24 (fork): Elias Premiere (AZERTY) after the upstream sync: 289 of his 309 Premiere keys mapped (was 270), ABC-AZERTY punctuation by key position with a full-table test, Workspace 1–9 slots, Effect Controls Show Only Keyframed Properties, Direct Manipulation on/off, and Window ▸ User Profiles ▸ Elias Premiere (AZERTY) with his MY WORKSPACE 1 layouts (desktop, laptop) and settings; see [the preset and profile](docs/fork/elias-shortcuts.md).
