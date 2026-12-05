@@ -9,6 +9,10 @@ fn cli(args: &[&str]) -> Output {
     crate::filmcraft_command().args(args).output().expect("spawn filmcraft-cli")
 }
 
+fn strs(v: &[String]) -> Vec<&str> {
+    v.iter().map(String::as_str).collect()
+}
+
 fn json_out(o: &Output) -> Value {
     assert!(o.status.success(), "failed: {}", String::from_utf8_lossy(&o.stderr));
     serde_json::from_slice(&o.stdout).expect("JSON on stdout")
@@ -23,10 +27,10 @@ fn help_and_usage_errors() {
     assert_eq!(cli(&["frobnicate"]).status.code(), Some(2));
     assert_eq!(cli(&["exec", "file.newBin", "notkv"]).status.code(), Some(2));
     // Invalid --bridge is a usage error (exit 2) for both exec and mcp (#921).
-    assert_eq!(cli(&["--bridge", "0.0.0.0:9876", "exec", "inspect.project"]).status.code(), Some(2));
+    assert_eq!(cli(&["--bridge", "0.0.0.0:9886", "exec", "inspect.project"]).status.code(), Some(2));
     let tmp = std::env::temp_dir();
     let tmp = tmp.to_str().unwrap();
-    assert_eq!(cli(&["mcp", "--bridge", "0.0.0.0:9876", "--automation-read-root", tmp, "--automation-write-root", tmp]).status.code(), Some(2));
+    assert_eq!(cli(&["mcp", "--bridge", "0.0.0.0:9886", "--automation-read-root", tmp, "--automation-write-root", tmp]).status.code(), Some(2));
 }
 
 /// An agent entry point does not start without the folders its file access is confined to
@@ -79,6 +83,24 @@ fn mcp_needs_automation_roots_and_keeps_to_them() {
     assert!(out.join("p.fcproj").exists());
     assert!(text(3).contains("cannot read"), "{}", text(3));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `mcp`'s window options: `--when-closed` takes one of the three choices and only means something
+/// for a session that may use the window; `mcp --bridge` still works for one release and says it
+/// is going away.
+#[test]
+fn mcp_window_options() {
+    // the fork's mandatory automation roots (AGENTS.md rule 18), so each call fails for the reason it tests
+    let tmp = std::env::temp_dir();
+    let tmp = tmp.to_str().unwrap();
+    let mcp = |rest: &[&'static str]| -> Vec<String> {
+        ["mcp"].iter().chain(rest).map(|s| s.to_string()).chain(["--automation-read-root", tmp, "--automation-write-root", tmp].map(String::from)).collect()
+    };
+    assert_eq!(cli(&strs(&mcp(&["--when-closed", "later"]))).status.code(), Some(2));
+    assert_eq!(cli(&strs(&mcp(&["--headless", "--when-closed", "launch"]))).status.code(), Some(2));
+    assert_eq!(cli(&strs(&mcp(&["--bridge", "127.0.0.1:1", "--headless"]))).status.code(), Some(2));
+    let o = crate::filmcraft_command().args(mcp(&["--bridge", "127.0.0.1:1"])).stdin(Stdio::null()).output().expect("spawn filmcraft-cli");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("deprecated"), "{}", String::from_utf8_lossy(&o.stderr));
 }
 
 #[test]

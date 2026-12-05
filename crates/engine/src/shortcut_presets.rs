@@ -26,6 +26,10 @@ pub const FILMCRAFT_PANEL: &[Entry] = &[
     ("effectControls.graphZoomIn", "=", "Effect Controls"),
     ("effectControls.graphZoomOut", "-", "Effect Controls"),
     ("effectControls.graphZoomToFit", "\\", "Effect Controls"),
+    ("script.thumbnailBack", "Shift+Left", "Script"),
+    ("script.thumbnailForward", "Shift+Right", "Script"),
+    ("edit.clear", "Backspace", "Script"),
+    ("edit.clear", "Delete", "Script"),
 ];
 
 /// Premiere Pro's default keyboard (macOS) mapped onto FilmCraft commands. FilmCraft Default takes

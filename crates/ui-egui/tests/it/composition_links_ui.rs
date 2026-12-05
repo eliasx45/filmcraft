@@ -45,7 +45,10 @@ fn composition_picker_reads_names_and_exposes_automation_controls() {
     let (tx, rx) = mpsc::channel();
     let mut app = FilmcraftApp::new(Session::default()).with_control(rx);
     app.hooks.pick_files = Some(Box::new(move |_| vec![source.to_string_lossy().into_owned()]));
-    let harness = Harness::builder().with_size(egui::vec2(1280.0, 800.0)).with_max_steps(10000).build_eframe(move |_| app);
+    let harness = Harness::builder().with_size(egui::vec2(1280.0, 800.0)).with_max_steps(10000).build_eframe(move |cc| {
+        filmcraft_ui_egui::framework::install_headless(&cc.egui_ctx);
+        app
+    });
     let mut driver = Driver { harness, tx };
     driver.call("ui.menu.invoke", json!({"id":"link.import","params":{}}));
     driver.call("ui.click", json!({"id":"effectcraftLink.browse"}));
@@ -95,7 +98,10 @@ fn replace_menu_keeps_original_until_link_is_ready() {
     let mut app = FilmcraftApp::new(session).with_control(rx);
     let picked = destination.clone();
     app.hooks.pick_save_as = Some(Box::new(move |_, _, _| Some(picked.to_string_lossy().into_owned())));
-    let harness = Harness::builder().with_size(egui::vec2(1280.0, 800.0)).with_max_steps(10000).build_eframe(move |_| app);
+    let harness = Harness::builder().with_size(egui::vec2(1280.0, 800.0)).with_max_steps(10000).build_eframe(move |cc| {
+        filmcraft_ui_egui::framework::install_headless(&cc.egui_ctx);
+        app
+    });
     let mut driver = Driver { harness, tx };
     driver.call("ui.menu.invoke", json!({"id":"link.replace"}));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -178,7 +184,10 @@ fn a_refused_replace_explains_itself_in_a_dialog() {
     // nothing selected: the handoff refuses
     session.state.selection.clear();
     let app = FilmcraftApp::new(session).with_control(rx);
-    let harness = Harness::builder().with_size(egui::vec2(1280.0, 800.0)).with_max_steps(10000).build_eframe(move |_| app);
+    let harness = Harness::builder().with_size(egui::vec2(1280.0, 800.0)).with_max_steps(10000).build_eframe(move |cc| {
+        filmcraft_ui_egui::framework::install_headless(&cc.egui_ctx);
+        app
+    });
     let mut driver = Driver { harness, tx };
     let (request, reply) = ControlRequest::new("ui.menu.invoke", json!({"id":"link.replace","params":{}}));
     driver.tx.send(request).unwrap();
@@ -238,7 +247,10 @@ fn replace_goes_into_the_effectcraft_project_that_is_open_without_a_file_dialog(
     let mut app = FilmcraftApp::new(session).with_control(rx);
     app.hooks.effectcraft_open_project = Some(Box::new(move || Some(port)));
     app.hooks.pick_save_as = Some(Box::new(|_, _, _| panic!("no file dialog when EffectCraft has a project open")));
-    let harness = Harness::builder().with_size(egui::vec2(1280.0, 800.0)).with_max_steps(10000).build_eframe(move |_| app);
+    let harness = Harness::builder().with_size(egui::vec2(1280.0, 800.0)).with_max_steps(10000).build_eframe(move |cc| {
+        filmcraft_ui_egui::framework::install_headless(&cc.egui_ctx);
+        app
+    });
     let mut driver = Driver { harness, tx };
     let started = driver.call("ui.menu.invoke", json!({"id":"link.replace"}));
     assert!(started["request"].is_u64(), "{started}");

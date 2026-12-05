@@ -12,11 +12,23 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::live::{Live, LiveConfig, Target};
 use crate::{AutomationError, BridgeClient, png_rgba};
 
 pub enum Backend {
     Headless(Arc<Mutex<Session>>),
     Bridge(Arc<BridgeClient>),
+    /// The open window while agents may use it, otherwise a headless session ([`crate::live`]).
+    Live(Arc<Live>),
+}
+
+/// Where one tool call runs, found once per call ([`FilmcraftMcp::on`]). A call made of several
+/// requests (a batch, a long export's polls, a frame render) keeps it, so a live session that finds
+/// the app gone halfway doesn't finish the call in another session.
+#[derive(Clone)]
+pub(crate) enum On {
+    Session(Arc<Mutex<Session>>),
+    App(Arc<BridgeClient>),
 }
 
 /// A panic payload as text.
@@ -261,6 +273,11 @@ impl FilmcraftMcp {
         self.confine = Some(Arc::new(roots));
         self
     }
+    /// Plain `mcp` with the suite's `AI-MCP` flag: the open window while agents may use it, otherwise
+    /// headless ([`crate::live`]).
+    pub fn live(config: LiveConfig) -> Self {
+        Self { backend: Arc::new(Backend::Live(Arc::new(Live::new(config)))), confine: None, render_lock: Arc::default(), tool_router: Self::tool_router() }
+    }
 
     pub async fn serve_stdio(self) -> Result<(), AutomationError> {
         self.serve_io(tokio::io::stdin(), tokio::io::stdout()).await
@@ -287,32 +304,51 @@ impl FilmcraftMcp {
         r.map(|_| ())
     }
 
+    /// Where the next call runs. A live session looks for the app first (or applies the closed-app
+    /// choice); its error tells the agent what to do.
+    pub(crate) async fn on(&self) -> Result<On, AutomationError> {
+        match &*self.backend {
+            Backend::Headless(s) => Ok(On::Session(s.clone())),
+            Backend::Bridge(b) => Ok(On::App(b.clone())),
+            Backend::Live(live) => match live.resolve().await.map_err(AutomationError::Other)? {
+                Target::Window(b) => Ok(On::App(b)),
+                Target::Headless(h) => Ok(On::Session(h.session.clone())),
+            },
+        }
+    }
+
     /// Run an engine command on whichever backend, inside the automation roots when confined.
-    pub async fn run(&self, id: &str, mut params: Value) -> Result<Value, AutomationError> {
+    pub async fn run(&self, id: &str, params: Value) -> Result<Value, AutomationError> {
+        let on = self.on().await?;
+        self.run_checked_on(&on, id, params).await
+    }
+
+    /// Run an agent's engine command where `on` says, inside the automation roots when confined.
+    pub(crate) async fn run_checked_on(&self, on: &On, id: &str, mut params: Value) -> Result<Value, AutomationError> {
         // file paths are the agent's: relative ones are resolved here, not stored as given
         crate::paths::absolute_file_params(id, &mut params);
         if let Some(c) = self.confine.clone() {
             let lookup = c.check_command(id, &params).map_err(AutomationError::BadRequest)?;
-            self.check_lookup(&c, lookup).await?;
+            self.check_lookup(on, &c, lookup).await?;
         }
-        self.execute(id, params).await
+        self.run_on(on, id, params).await
     }
 
-    /// Look up where an implicitly writing command would write, and check it.
-    async fn check_lookup(&self, c: &crate::confine::Confinement, lookup: Option<crate::confine::Lookup>) -> Result<(), AutomationError> {
+    /// Look up where an implicitly writing command would write (in the session `on` names), and check it.
+    async fn check_lookup(&self, on: &On, c: &crate::confine::Confinement, lookup: Option<crate::confine::Lookup>) -> Result<(), AutomationError> {
         let Some(lookup) = lookup else { return Ok(()) };
         let query = match lookup {
             crate::confine::Lookup::ProjectFile => "project.inspect",
             crate::confine::Lookup::QueueOutputs => "export.queue.list",
         };
-        let found = self.execute(query, json!({})).await?;
+        let found = self.run_on(on, query, json!({})).await?;
         c.check_lookup(lookup, &found).map_err(AutomationError::BadRequest)
     }
 
-    /// Run an engine command on whichever backend, unchecked: the server's own queries.
-    async fn execute(&self, id: &str, params: Value) -> Result<Value, AutomationError> {
-        match &*self.backend {
-            Backend::Headless(s) => {
+    /// Run an engine command where `on` says, unchecked: the server's own queries.
+    pub(crate) async fn run_on(&self, on: &On, id: &str, params: Value) -> Result<Value, AutomationError> {
+        match on {
+            On::Session(s) => {
                 let s = s.clone();
                 let id = id.to_string();
                 tokio::task::spawn_blocking(move || {
@@ -323,7 +359,7 @@ impl FilmcraftMcp {
                 .await
                 .map_err(join_error)?
             }
-            Backend::Bridge(b) => b.execute(id, params).await,
+            On::App(b) => b.execute(id, params).await,
         }
     }
 
@@ -336,46 +372,67 @@ impl FilmcraftMcp {
     /// `project.inspect` just reported keeps the pair consistent: the returned `sequence`, when
     /// not null, always describes the sequence the returned `project.activeSequence` names.
     async fn document(&self) -> Result<Value, AutomationError> {
-        let project = self.run("project.inspect", json!({})).await?;
+        let on = self.on().await?;
+        let project = self.run_on(&on, "project.inspect", json!({})).await?;
         // `ItemId` is a u64 (`item_p` parses the `item` param with `u64_p`): read it as one too,
         // not `as_i64`, so an id above `i64::MAX` is still looked up instead of silently going null.
         let active = project.get("activeSequence").and_then(Value::as_u64);
         let sequence = match active {
-            Some(id) => self.run("sequence.inspect", json!({"item": id})).await.ok(),
+            Some(id) => self.run_on(&on, "sequence.inspect", json!({"item": id})).await.ok(),
             None => None,
         };
         Ok(json!({"project": project, "sequence": sequence}))
     }
 
-    fn bridge_client(&self) -> Option<Arc<BridgeClient>> {
+    /// The open app this call goes to, or why there is none.
+    async fn app(&self) -> Result<Arc<BridgeClient>, String> {
+        match self.on().await.map_err(|e| e.to_string())? {
+            On::App(b) => Ok(b),
+            On::Session(_) => Err(self.no_window()),
+        }
+    }
+
+    /// Why a tool that needs the open window has none in this session.
+    fn no_window(&self) -> String {
         match &*self.backend {
-            Backend::Bridge(b) => Some(b.clone()),
-            Backend::Headless(_) => None,
+            Backend::Live(_) => "this tool needs the open FilmCraft window, and this MCP session works without one: the ArtCraft Launcher's \
+                 AI agents switch doesn't let agents use FilmCraft, or FilmCraft was closed and Settings ▸ AI Integrations ▸ When FilmCraft \
+                 Is Closed is set to work without a window (or `--when-closed headless`). The session stays without a window; start a new \
+                 MCP session once FilmCraft is open"
+                .into(),
+            _ => "this tool needs the open FilmCraft window: turn on ArtCraft Launcher › Settings › AI agents for FilmCraft and run plain \
+                 `filmcraft-cli mcp` (without --headless)"
+                .into(),
         }
     }
 
     async fn ui(&self, method: &str, mut params: Value) -> Result<CallToolResult, McpError> {
-        if let Some(c) = self.confine.clone() {
-            if ENGINE_METHODS.contains(&method)
-                && let Some(id) = params.get("command").and_then(Value::as_str).map(str::to_string)
-                && let Some(inner) = params.get_mut("params")
-            {
-                crate::paths::absolute_file_params(&id, inner);
+        // the confinement rules first: a refused call must not open the app
+        let lookup = match self.confine.clone() {
+            Some(c) => {
+                if ENGINE_METHODS.contains(&method)
+                    && let Some(id) = params.get("command").and_then(Value::as_str).map(str::to_string)
+                    && let Some(inner) = params.get_mut("params")
+                {
+                    crate::paths::absolute_file_params(&id, inner);
+                }
+                match c.check_control(method, &params) {
+                    Ok(lookup) => Some((c, lookup)),
+                    Err(m) => return Ok(fail(AutomationError::BadRequest(m))),
+                }
             }
-            let checked = match c.check_control(method, &params) {
-                Ok(lookup) => self.check_lookup(&c, lookup).await,
-                Err(m) => Err(AutomationError::BadRequest(m)),
-            };
-            if let Err(e) = checked {
-                return Ok(fail(e));
-            }
+            None => None,
+        };
+        let b = match self.app().await {
+            Ok(b) => b,
+            Err(e) => return Ok(fail(e)),
+        };
+        if let Some((c, lookup)) = lookup
+            && let Err(e) = self.check_lookup(&On::App(b.clone()), &c, lookup).await
+        {
+            return Ok(fail(e));
         }
-        match self.bridge_client() {
-            Some(b) => wrap(b.call(method, params).await),
-            None => Ok(fail(
-                "this tool drives the live app: run `filmcraft-cli mcp --bridge 127.0.0.1:<port> --automation-read-root DIR --automation-write-root DIR` with the app started as `filmcraft --control <port>`",
-            )),
-        }
+        wrap(b.call(method, params).await)
     }
 }
 
@@ -423,10 +480,14 @@ impl FilmcraftMcp {
     )]
     async fn command_batch(&self, Parameters(p): Parameters<BatchParams>) -> Result<CallToolResult, McpError> {
         let stop = p.stop_on_error.unwrap_or(true);
+        let on = match self.on().await {
+            Ok(on) => on,
+            Err(e) => return Ok(fail(e)),
+        };
         let (mut completed, mut failed, mut results) = (0u32, 0u32, Vec::new());
         for st in p.steps {
             let r = match command_params(st.params) {
-                Ok(params) => self.run(&st.id, params).await,
+                Ok(params) => self.run_checked_on(&on, &st.id, params).await,
                 Err(m) => Err(AutomationError::Other(format!("{}: {m}", st.id))),
             };
             match r {
@@ -499,9 +560,12 @@ impl FilmcraftMcp {
     )]
     async fn render_frame(&self, Parameters(p): Parameters<RenderParams>) -> Result<CallToolResult, McpError> {
         let max = p.max_side.unwrap_or(960);
-        match &*self.backend {
-            Backend::Headless(s) => {
-                let s = s.clone();
+        let on = match self.on().await {
+            Ok(on) => on,
+            Err(e) => return Ok(fail(e)),
+        };
+        match on {
+            On::Session(s) => {
                 let r = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AutomationError> {
                     let g = s.lock().unwrap_or_else(PoisonError::into_inner);
                     // read-only: render at `seconds` without moving the playhead (#114)
@@ -519,32 +583,33 @@ impl FilmcraftMcp {
                     Err(e) => fail(e),
                 })
             }
-            Backend::Bridge(b) => {
+            On::App(b) => {
                 // held until the playhead is back, also for the no-`seconds` screenshot, which must not catch another call's seek
                 let _turn = self.render_lock.lock().await;
                 let Some(sec) = p.seconds else {
                     return self.screenshot(&b.clone(), Some("Program".into()), max).await;
                 };
+                let on = On::App(b.clone());
                 // The Program monitor shows the playhead's frame, so the live playhead has to move
                 // for the screenshot; put it (and the selection, which may follow it) back after,
                 // so the tool stays read-only (#114).
-                let before = match self.run("sequence.inspect", json!({})).await {
+                let before = match self.run_on(&on, "sequence.inspect", json!({})).await {
                     Ok(v) => v,
                     Err(e) => return Ok(fail(e)),
                 };
-                if let Err(e) = self.run("playhead.set", json!({"seconds": sec})).await {
+                if let Err(e) = self.run_on(&on, "playhead.set", json!({"seconds": sec})).await {
                     return Ok(fail(e));
                 }
                 let shot = self.screenshot(&b.clone(), Some("Program".into()), max).await;
                 if let Some(t) = before.get("playhead").and_then(Value::as_i64) {
-                    let _ = self.run("playhead.set", json!({"time": t})).await;
+                    let _ = self.run_on(&on, "playhead.set", json!({"time": t})).await;
                 }
                 // only when it changed: selecting also leaves trim mode
-                let now = self.run("sequence.inspect", json!({})).await.ok();
+                let now = self.run_on(&on, "sequence.inspect", json!({})).await.ok();
                 if let Some(sel) = before.get("selection").filter(|v| v.is_array())
                     && now.as_ref().and_then(|n| n.get("selection")) != Some(sel)
                 {
-                    let _ = self.run("timeline.select", json!({"clips": sel})).await;
+                    let _ = self.run_on(&on, "timeline.select", json!({"clips": sel})).await;
                 }
                 shot
             }
@@ -620,9 +685,9 @@ impl FilmcraftMcp {
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
     )]
     async fn ui_screenshot(&self, Parameters(p): Parameters<ShotParams>) -> Result<CallToolResult, McpError> {
-        match self.bridge_client() {
-            Some(b) => self.screenshot(&b, p.panel, p.max_side.unwrap_or(1600)).await,
-            None => Ok(fail("ui_screenshot needs bridge mode")),
+        match self.app().await {
+            Ok(b) => self.screenshot(&b, p.panel, p.max_side.unwrap_or(1600)).await,
+            Err(e) => Ok(fail(e)),
         }
     }
 
@@ -635,6 +700,55 @@ impl FilmcraftMcp {
         let params = command_params(p.params).map_err(|m| McpError::invalid_params(m, None))?;
         self.ui(&p.method, params).await
     }
+
+    #[tool(
+        title = "Agent folders",
+        description = "Where FilmCraft opens and saves files for agents. Put files FilmCraft should open in read_folder (or a folder below it) and find what it saves in write_folder. Both are usually FilmCraft's agent folder in Documents/ArtCraft/Agents; the person may have set others in Settings > AI Integrations. null means there is no such folder now. `confined` says whether FilmCraft holds agents to these folders.",
+        annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn agent_folders(&self) -> Result<CallToolResult, McpError> {
+        let folders = match &*self.backend {
+            Backend::Live(live) => match live.current() {
+                Some(Target::Headless(h)) => craft_control::agents::folders_answer(&headless_folders(&h.folders)),
+                _ => match live.window_folders().await {
+                    Ok(folders) => craft_control::agents::folders_answer(&folders),
+                    Err(e) => return Ok(fail(e)),
+                },
+            },
+            Backend::Headless(_) | Backend::Bridge(_) => json!({"read_folder": null, "write_folder": null}),
+        };
+        Ok(ok_json(&folders_reply(folders, self.confine.as_deref())))
+    }
+}
+
+/// A headless session's folders in the shape of the window's: the first read folder.
+fn headless_folders(f: &craft_control::agents::HeadlessFolders) -> craft_control::agents::AgentFolders {
+    let mut folders = craft_control::agents::AgentFolders::default();
+    folders.read = f.read.first().cloned();
+    folders.write = f.write.clone();
+    folders
+}
+
+/// `agent_folders`' answer: the folders, and whether FilmCraft holds agents to them. Unconfined, the
+/// agent is not told a limit is enforced that isn't; confined (the fork's `--automation-read-root` /
+/// `--automation-write-root`, AGENTS.md rule 18), it is told the roots that are.
+fn folders_reply(mut folders: Value, confine: Option<&crate::confine::Confinement>) -> Value {
+    match confine {
+        Some(c) => {
+            folders["confined"] = json!(true);
+            folders["note"] = json!(format!(
+                "FilmCraft refuses file paths outside this session's automation roots: {}. Put the files you give FilmCraft and the files you ask it to save inside them.",
+                c.describe()
+            ));
+        }
+        None => {
+            folders["confined"] = json!(false);
+            folders["note"] = json!(
+                "Use these folders for the files you give FilmCraft and the files you ask it to save. FilmCraft does not yet refuse paths outside them, so stay inside them yourself."
+            );
+        }
+    }
+    folders
 }
 
 impl FilmcraftMcp {
@@ -678,7 +792,7 @@ impl FilmcraftMcp {
     }
 }
 
-const INSTRUCTIONS: &str = "FilmCraft video editor (Premiere Pro-class). Every edit is an engine command: `command_list` to discover ids/params, `command_run` to execute (undoable; `command_batch` runs several). `doc_inspect` (or `project_inspect`/`sequence_inspect`) returns ids you can pass to commands; `render_preview` shows the result. In bridge mode the `ui_*` tools drive the live app: `ui_elements` lists clickable ids, `ui_click`/`ui_drag`/`ui_key` operate it, `ui_screenshot` shows it. Time is in ticks: 254016000000 per second (commands also accept `seconds`, `frame` or `timecode`).";
+const INSTRUCTIONS: &str = "FilmCraft video editor (Premiere Pro-class). Every edit is an engine command: `command_list` to discover ids/params, `command_run` to execute (undoable; `command_batch` runs several). `doc_inspect` (or `project_inspect`/`sequence_inspect`) returns ids you can pass to commands; `render_preview` shows the result; `agent_folders` tells where to put files for FilmCraft and where it saves. With the open app the `ui_*` tools drive its window: `ui_elements` lists clickable ids, `ui_click`/`ui_drag`/`ui_key` operate it, `ui_screenshot` shows it. Time is in ticks: 254016000000 per second (commands also accept `seconds`, `frame` or `timecode`).";
 
 /// Resources: the project (as `doc_inspect`) and the command catalog (as `command_list`).
 const DOCUMENT_URI: &str = "filmcraft://document";

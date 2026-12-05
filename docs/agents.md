@@ -7,14 +7,18 @@ FilmCraft from an agent. Part 2 covers developing FilmCraft as an agent.
 
 ## 1. MCP server
 
-`filmcraft-cli mcp` serves MCP on stdio. It has two modes:
+`filmcraft-cli mcp` serves MCP on stdio. It has these modes:
 
 | Mode | Command | What it drives |
 |---|---|---|
-| Headless | `filmcraft-cli mcp --demo` or `--project p.fcproj` (neither = empty project) | an in-process engine session, no window |
-| Bridge | `filmcraft-cli mcp --bridge 127.0.0.1:9876` | the running desktop app started with `filmcraft --control 9876` |
+| Live | `filmcraft-cli mcp` (with the suite's `AI-MCP` flag) | the open FilmCraft window while ArtCraft Launcher › Settings › AI agents lets agents use FilmCraft; otherwise a session without a window |
+| Headless | `filmcraft-cli mcp --headless`, `--demo` or `--project p.fcproj` (or plain `mcp` without the `AI-MCP` flag) | an in-process engine session, no window |
+| Bridge (deprecated) | `filmcraft-cli mcp --bridge 127.0.0.1:9886` | the running desktop app started with `filmcraft --control 9886`; prints a deprecation line and goes away in the next release |
 
-Both modes need **`--automation-read-root DIR`** and **`--automation-write-root DIR`** (each
+`--data-dir DIR` names the data folder (user presets; in live mode also where the app publishes its
+connection and keeps Settings).
+
+Every mode needs (fork) **`--automation-read-root DIR`** and **`--automation-write-root DIR`** (each
 repeatable; the folders must exist) and refuse to start without them (exit 2), as AGENTS.md rule 18
 asks. The agent may read files only under a read root or a write root, and write files only under a
 write root. Every command it sends (`command_run`, each `command_batch` step, `media_import`, an
@@ -30,10 +34,9 @@ write root. Every command it sends (`command_run`, each `command_batch` step, `m
 
 A refused command is an error that names the path and the roots. Media that a project or
 interchange file opened inside the roots refers to is read where that file says, and FilmCraft's own
-data folder (`--data-dir`: presets, caches, recovery) is the app's. In bridge mode the input tools
-(`ui_click`, `ui_key`, `ui_type`, `ui_drag`) act as a user in the app's own dialogs and are not
-checked. Headless mode also takes `--data-dir DIR` and `--no-user-prefs`. Any other option is
-rejected (exit 2).
+data folder (`--data-dir`: presets, caches, recovery) is the app's. Driving the window (live or bridge
+mode), the input tools (`ui_click`, `ui_key`, `ui_type`, `ui_drag`) act as a user in the app's own
+dialogs and are not checked. Headless mode also takes `--no-user-prefs`. Any other option is rejected (exit 2).
 
 **Preferences.** Headless sessions (`mcp` and every other CLI subcommand) read the user's
 `preferences.json` from the data directory (`--data-dir DIR`, by default the app's), as the app does:
@@ -42,13 +45,42 @@ user's, so an agent edits as the user would. The file is read at startup, never 
 app's own (the automation roots don't apply to it). `--no-user-prefs` keeps FilmCraft's defaults, for
 runs that must not depend on whoever runs them (tests).
 
-**Claude Code.** The repository's `.mcp.json` registers both servers (`filmcraft` = bridge,
+### Agents in the open window
+
+Adding FilmCraft to an MCP client is the ArtCraft Launcher's job: its Settings › AI agents ›
+*Let AI agents use Craft apps* writes one `ArtCraft` entry for every installed Craft app into the MCP
+clients it supports. FilmCraft writes no client configuration itself.
+
+- While the switch names FilmCraft, the open app serves its control channel on `127.0.0.1` for agents
+  (Settings › AI Integrations › Control Port; 0 picks a free port) with a token kept in its data folder
+  (`agent-token`), and publishes the port, its process id and the token file in
+  `agent-connection.json` beside it. When the switch turns off, the server stops and the file goes,
+  without a restart. `filmcraft --control` manages its own server for the whole run instead.
+- `filmcraft-cli mcp` reads that file on every tool call, so the app may start, quit or change port
+  while the MCP client stays connected. It signs in with the challenge handshake: the app first
+  proves it holds the token, and the token never crosses the wire.
+- While agents may use FilmCraft but it is closed, Settings › AI Integrations › When FilmCraft Is
+  Closed decides (`--when-closed launch|headless|error` overrides it): open FilmCraft and wait for it,
+  work without a window, or answer with an error that says to open it. A session that went headless
+  stays headless, so the project doesn't move under the agent.
+- `agent_folders` tells the agent where to put files for FilmCraft and where it saves:
+  Settings › AI Integrations' folders, else `Documents/ArtCraft/Agents/FilmCraft`. Upstream FilmCraft
+  does not hold agents to them yet (`"confined": false`; the folder lock is
+  [#4289](https://github.com/storytold/filmcraft/pull/4289)). In this fork every session is confined to
+  its `--automation-read-root` / `--automation-write-root` folders (above), and `agent_folders` says so
+  (`"confined": true`, naming the roots).
+- Only the person changes Settings › AI Integrations: `prefs.set` and `prefs.reset` refuse the
+  `integrations` keys, `ui.set` refuses them in the Settings dialog's draft, and the dialog's OK
+  puts back values that control input (`ui.click`, `ui.type`, `ui.key`) changed, so an agent can't
+  widen its own folders.
+
+**Developing FilmCraft.** The repository's `.mcp.json` registers both servers (`filmcraft` = bridge,
 `filmcraft-headless` = demo). Both point at `target/release/filmcraft-cli`, so build it first:
 
 ```sh
 cargo build --release -p filmcraft-cli -p filmcraft
 export FILMCRAFT_CONTROL_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
-./target/release/filmcraft --control 9876 &      # only for the bridge server
+./target/release/filmcraft --control 9886 &      # only for the bridge server
 claude                                           # approve the project MCP servers when asked
 ```
 
@@ -60,7 +92,7 @@ claude mcp add filmcraft-headless -- /abs/path/filmcraft/target/release/filmcraf
 ```
 
 ```json
-{ "mcpServers": { "filmcraft": { "command": "/abs/path/filmcraft-cli", "args": ["mcp", "--bridge", "127.0.0.1:9876", "--automation-read-root", "/abs/path/media", "--automation-write-root", "/abs/path/edit"] } } }
+{ "mcpServers": { "filmcraft": { "command": "/abs/path/filmcraft-cli", "args": ["mcp", "--bridge", "127.0.0.1:9886", "--automation-read-root", "/abs/path/media", "--automation-write-root", "/abs/path/edit"] } } }
 ```
 
 The repository's `.mcp.json` lets the agent read the checkout and write under `target/`.
@@ -224,10 +256,12 @@ progress and stop it:
 
 ## 2. Control channel
 
-`filmcraft --control 9876` (or `FILMCRAFT_CONTROL_PORT=9876`) listens on `127.0.0.1` only. Send one
+`filmcraft --control 9886` (or `FILMCRAFT_CONTROL_PORT=9886`) listens on `127.0.0.1` only. Send one
 JSON request per line and get one JSON reply per line. Set a fresh `FILMCRAFT_CONTROL_TOKEN` for the
 desktop session as above; the CLI / MCP bridge must inherit the same variable. Raw requests must
-include it as `token` on every line (replace the placeholders below). Full setup and method table:
+include it as `token` on every line (replace the placeholders below). If the listener could not
+start (port already bound, missing token), `ui.inspect` reports it under `control`; a bridge that
+reaches another program's server names that instead of a parse error. Full setup and method table:
 [control-protocol.md](control-protocol.md).
 
 ```jsonc
@@ -247,7 +281,7 @@ Minimal client:
 
 ```python
 import json, os, socket
-s = socket.create_connection(("127.0.0.1", 9876)); f = s.makefile("rw")
+s = socket.create_connection(("127.0.0.1", 9886)); f = s.makefile("rw")
 def call(method, **params):
     f.write(json.dumps({"id": 1, "token": os.environ["FILMCRAFT_CONTROL_TOKEN"], "method": method, "params": params}) + "\n"); f.flush()
     return json.loads(f.readline())
@@ -310,7 +344,7 @@ filmcraft-cli --project p.fcproj export out --preset "YouTube 1080p Full HD" --s
 filmcraft-cli export --list-presets prores       # built-in + user presets (--data-dir for another library)
 filmcraft-cli --project p.fcproj exec export.queue.add preset="Apple ProRes 422 HQ" path=renders/ start=true wait=true
 echo '{"id":"file.newBin","params":{"name":"Selects"}}' | filmcraft-cli --project p.fcproj --save run -
-filmcraft-cli --bridge 127.0.0.1:9876 exec window.workspace.color   # the running app
+filmcraft-cli --bridge 127.0.0.1:9886 exec window.workspace.color   # the running app
 ```
 
 `key=value` values are parsed as JSON when they can be (`3.5`, `true`, `[1,2]`), otherwise taken as
@@ -375,7 +409,7 @@ failed write reports an error. The menu opens the normal save dialog; cancelling
 
 For any UI change, look at the result:
 
-1. `cargo run --release -p filmcraft -- --control 9876`
+1. `cargo run --release -p filmcraft -- --control 9886`
 2. Drive the feature through the control channel or the MCP bridge: commands, then clicks and drags
    by automation id.
 3. Assert on `ui.inspect`, `ui.elements` and `sequence.inspect`.

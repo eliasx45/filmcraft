@@ -36,7 +36,10 @@ impl Driver {
         session.prefs_path = Some(data.join("preferences.json"));
         let (tx, rx) = channel();
         let app = FilmcraftApp::new(session).with_control(rx);
-        let harness = Harness::builder().with_size(egui::vec2(w, h)).with_max_steps(10_000).build_eframe(move |_cc| app);
+        let harness = Harness::builder().with_size(egui::vec2(w, h)).with_max_steps(10_000).build_eframe(move |cc| {
+            filmcraft_ui_egui::framework::install_headless(&cc.egui_ctx);
+            app
+        });
         let mut d = Driver { harness, tx };
         d.frames(4);
         d
@@ -169,11 +172,16 @@ fn the_profile_brings_his_desktop_layout_keys_and_settings() {
     let divider = d.rects("dock.gutter.").into_iter().find(|g| g[2] > g[3] && g[1] > ec[1] && g[1] < timeline[1]).expect("the gutter between the rows");
     let middle = divider[1] + divider[3] / 2.0;
     close((middle - top) / (timeline[1] + timeline[3] - top), 0.5894, 0.03, "top row");
-    assert!((tools[2] - 86.0).abs() <= 8.0, "Tools {tools:?}");
-    assert!((meters[2] - 88.0).abs() <= 8.0, "Audio Meters {meters:?}");
+    // his fixed sizes are frame widths: since the craft-libs dock (upstream merge, Dec 2026) a fixed
+    // split sizes the frame's cell, and the panel inside it is inset FRAME_INSET in all
+    assert!((tools[2] - (86.0 - FRAME_INSET)).abs() <= 8.0, "Tools {tools:?}");
+    assert!((meters[2] - (88.0 - FRAME_INSET)).abs() <= 8.0, "Audio Meters {meters:?}");
     assert!(program[3] > timeline[1] + timeline[3] - ec[1] - 40.0, "Program runs the full height: {program:?}");
     assert!(fx[0] > eg[0], "the Project group is right of Essential Graphics");
 }
+
+/// A panel's width inside its frame cell: 8 pt of frame on each side (craft-libs dock).
+const FRAME_INSET: f64 = 16.0;
 
 /// In a laptop-sized window the profile opens the laptop version: Tools and the Timeline left,
 /// one group with the Program monitor shown on the right.
@@ -188,7 +196,7 @@ fn a_laptop_window_gets_the_laptop_layout() {
     let timeline = d.rect(PanelKind::Timeline);
     let width = program[0] + program[2] - tools[0];
     close(program[2] / width, 0.5035, 0.03, "Program group");
-    assert!((tools[2] - 51.0).abs() <= 10.0, "Tools {tools:?}");
+    assert!((tools[2] - (51.0 - FRAME_INSET)).abs() <= 10.0, "Tools {tools:?}");
     assert!(timeline[0] > tools[0] && timeline[0] + timeline[2] <= program[0] + 1.0);
     assert!(!d.app().ui.dock.contains(&PanelKind::AudioMeters), "his laptop layout has no meters");
 }

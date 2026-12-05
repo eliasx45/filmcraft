@@ -11,7 +11,7 @@
 //! playback, trim, audio and label settings. No Adobe file is read or shipped: the layout is
 //! FilmCraft's own panels at the proportions he set, and the values are plain numbers.
 
-use craft_ui::layout::SplitSize;
+use craft_behavior::dock::SplitSize;
 use serde_json::{Value, json};
 
 use crate::FilmcraftApp;
@@ -54,7 +54,7 @@ pub fn elias_desktop() -> Layout {
         hsplit(Ratio(0.3094), tabs(&[EssentialGraphics], 0), tabs(&[Project, Effects, Properties, EssentialSound], 1)),
     );
     let bottom = hsplit(FixedFirst(86.0), tabs(&[Tools], 0), hsplit(FixedSecond(88.0), tabs(&[Timeline], 0), tabs(&[AudioMeters], 0)));
-    Layout { root: Some(hsplit(Ratio(0.6891), vsplit(Ratio(0.5894), top, bottom), tabs(&[Program], 0))), floating: vec![] }
+    Layout::new(Some(hsplit(Ratio(0.6891), vsplit(Ratio(0.5894), top, bottom), tabs(&[Program], 0))), vec![])
 }
 
 /// Elias's MY WORKSPACE 1, laptop (1238 × 822): Tools and the Timeline on the left (49.65 %), one
@@ -65,7 +65,7 @@ pub fn elias_laptop() -> Layout {
     use PanelKind::*;
     use SplitSize::{FixedFirst, Ratio};
     let left = hsplit(FixedFirst(51.0), tabs(&[Tools], 0), tabs(&[Timeline], 0));
-    Layout { root: Some(hsplit(Ratio(0.4965), left, tabs(&[Properties, Effects, EssentialGraphics, EffectControls, Program, Project], 4))), floating: vec![] }
+    Layout::new(Some(hsplit(Ratio(0.4965), left, tabs(&[Properties, Effects, EssentialGraphics, EffectControls, Program, Project], 4))), vec![])
 }
 
 fn elias_workspaces() -> Vec<(&'static str, Layout)> {
@@ -211,7 +211,7 @@ fn apply(app: &mut FilmcraftApp, ctx: &egui::Context, p: &Profile, workspace: Op
 #[cfg(test)]
 mod tests {
     use super::*;
-    use craft_ui::docking::Node;
+    use craft_behavior::dock::Node;
 
     /// Both layouts are valid workspaces and hold each panel once.
     #[test]

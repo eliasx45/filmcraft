@@ -14,7 +14,10 @@ fn demo() -> Harness<'static, FilmcraftApp> {
     session.execute("file.openDemoProject", json!({})).expect("demo project");
     session.execute("sequence.snap", json!({"on": false})).expect("snapping off");
     let app = FilmcraftApp::new(session);
-    let mut harness = Harness::builder().with_size(egui::vec2(1600.0, 980.0)).with_step_dt(1.0 / 60.0).build_eframe(move |_cc| app);
+    let mut harness = Harness::builder().with_size(egui::vec2(1600.0, 980.0)).with_step_dt(1.0 / 60.0).build_eframe(move |cc| {
+        filmcraft_ui_egui::framework::install_headless(&cc.egui_ctx);
+        app
+    });
     for _ in 0..4 {
         harness.step();
     }

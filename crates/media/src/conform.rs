@@ -121,6 +121,13 @@ impl MediaSource for ConformSource {
         out.sample_rate = sample_rate;
         Ok(out)
     }
+    // Camera raw Source Settings reach the file under the conformed rate (merge with upstream #1078).
+    fn raw_info(&self) -> Option<crate::raw::RawInfo> {
+        self.inner.raw_info()
+    }
+    fn with_raw_settings(&self, settings: &crate::raw::RawSettings) -> Option<SharedSource> {
+        Some(Self::wrap(self.inner.with_raw_settings(settings)?, self.assumed))
+    }
 }
 
 #[cfg(test)]
